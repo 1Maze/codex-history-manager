@@ -2,9 +2,16 @@
 
 import contextlib
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import os
 from pathlib import Path
 import queue
@@ -175,6 +182,29 @@ def backup_database(source, destination):
         src.backup(dst)
 
 
+def try_lock_file(handle):
+    """Acquire a non-blocking exclusive OS lock; raises BlockingIOError if held."""
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            raise BlockingIOError(str(error)) from error
+
+
+def unlock_file(handle):
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
 def atomic_write(path, data, mode=0o600):
     fd, name = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     try:
@@ -182,13 +212,15 @@ def atomic_write(path, data, mode=0o600):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(name, mode)
+        if os.name != "nt":
+            os.chmod(name, mode)
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -638,14 +670,14 @@ class ChatStore:
         directory.mkdir(exist_ok=True)
         with (directory / (thread_id + ".lock")).open("a+b") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try_lock_file(handle)
             except BlockingIOError:
                 raise StoreError("Codex 正在使用这条聊天，请停止运行并关闭该聊天后再保存。", 409,
                                  code="writer_locked")
             try:
                 yield
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                unlock_file(handle)
 
     def build_projection(self, thread_id, data, source_path=None):
         with tempfile.TemporaryDirectory(prefix="codex-chat-verify-") as temporary:

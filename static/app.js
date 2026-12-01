@@ -184,13 +184,15 @@ function renderStatus() {
   $('file-meta').textContent = `UTF-8 · ${state.source.includes('\r\n') ? 'CRLF' : 'LF'} · ${new Blob([state.source]).size.toLocaleString()} B`;
   $('save').disabled = !state.opened || state.busy;
   $('save').querySelector('span').textContent = state.sync ? '同步保存' : state.handle ? '保存原文件' : '选择位置保存';
+  $('save-copy').disabled = !state.sync || state.busy;
+  $('save-copy').hidden = !state.sync;
   $('save-as').disabled = !state.opened || state.busy;
   $('manual-backup').disabled = $('backup-current').disabled = !state.sync || state.busy;
   $('preview-recovery').disabled = !state.sync || state.busy || dirty();
   $('open-backups').disabled = state.busy;
   $('refresh-backups').disabled = $('backup-current-only').disabled = state.busy;
-  $('recovery-mode').disabled = state.busy || local.provider === 'claude';
-  $('recovery-mode').hidden = local.provider === 'claude';
+  $('recovery-mode').disabled = state.busy || local.provider !== 'codex';
+  $('recovery-mode').hidden = local.provider !== 'codex';
   $('provider-select').disabled = state.busy;
   $('create-recovery-copy').disabled = state.busy || !local.recoveryPlan?.selectedTurns ||
     Number($('recovery-keep').value) !== local.recoveryPlan?.keep;
@@ -212,13 +214,13 @@ function renderStatus() {
   $('search').disabled = !state.opened; $('errors-only').disabled = !state.opened;
   $('type-filter').disabled = !state.opened || state.busy;
   $('status').lastChild.textContent = state.busy ? '正在保存...' : error ? '存在 JSON 错误' : '就绪';
-  $('save-status').textContent = !state.opened ? '未打开文件' : dirty() ? '有未保存的修改' : state.sync ? local.provider === 'claude' ? 'Claude JSONL 已读取' : 'JSONL / SQLite 已读取' : state.handle ? '与原文件一致' : '尚未关联原文件';
-  $('sqlite-mode').disabled = !state.sync || state.busy || local.provider === 'claude';
-  $('sqlite-mode').hidden = local.provider === 'claude';
+  $('save-status').textContent = !state.opened ? '未打开文件' : dirty() ? '有未保存的修改' : state.sync ? local.provider === 'claude' ? 'Claude JSONL 已读取' : local.provider === 'antigravity' ? 'Antigravity (Gemini) 会话已读取' : 'JSONL / SQLite 已读取' : state.handle ? '与原文件一致' : '尚未关联原文件';
+  $('sqlite-mode').disabled = !state.sync || state.busy || local.provider !== 'codex';
+  $('sqlite-mode').hidden = local.provider !== 'codex';
   $('reload-chat').disabled = !state.sync || state.busy;
-  $('repair-index').disabled = !state.sync || state.busy || dirty() || local.provider === 'claude';
-  $('repair-index').hidden = local.provider === 'claude';
-  $('reload-chat').title = local.provider === 'claude' ? '重新读取 Claude Code 会话' : '重新读取聊天和 SQLite';
+  $('repair-index').disabled = !state.sync || state.busy || dirty() || local.provider !== 'codex';
+  $('repair-index').hidden = local.provider !== 'codex';
+  $('reload-chat').title = local.provider === 'claude' ? '重新读取 Claude Code 会话' : local.provider === 'antigravity' ? '重新读取 Antigravity (Gemini) 会话' : '重新读取聊天和 SQLite';
   $('chat-search').disabled = state.busy;
   $('refresh-chats').disabled = state.busy;
   $('expand-all-projects').disabled = $('collapse-all-projects').disabled = state.busy || !visibleProjectGroups().length;
@@ -456,6 +458,7 @@ $('new').onclick = async () => {
   state.baseline = ''; renderStatus();
 };
 $('save').onclick = () => saveFile();
+$('save-copy').onclick = () => saveAsNewSession();
 $('save-as').onclick = () => saveFile(true);
 $('add').onclick = addRecord; $('delete').onclick = deleteRecord; $('format').onclick = formatContent;
 $('delete-after').onclick = deleteAfter;
@@ -556,11 +559,12 @@ async function api(path, body) {
 }
 function renderSyncInfo() {
   const info = state.sync?.info;
-  const labels = { aligned: '偏移一致', ahead: '索引超出文件', behind: '索引待更新', missing: '尚无索引', ready: 'JSONL 有效' };
+  const labels = { aligned: '偏移一致', ahead: '索引超出文件', behind: '索引待更新', missing: '尚无索引',
+    ready: local.provider === 'antigravity' ? 'SQLite / Protobuf 已解析' : 'JSONL 有效' };
   $('index-health').textContent = info ? labels[info.health] || info.health :
-    local.provider === 'claude' ? '未选择会话' : '未关联 SQLite';
+    local.provider !== 'codex' ? '未选择会话' : '未关联 SQLite';
   $('index-health').className = 'health ' + (info?.health || '');
-  $('index-offset').textContent = info ? local.provider === 'claude' ?
+  $('index-offset').textContent = info ? local.provider !== 'codex' ?
     `${info.counts?.messages || 0} 条消息 · ${info.fileBytes.toLocaleString()} B` :
     `${(info.projection?.next_rollout_byte_offset ?? 0).toLocaleString()} / ${info.fileBytes.toLocaleString()} B` : '';
   $('filename').title = info?.path || state.name;
@@ -573,8 +577,8 @@ function renderSyncInfo() {
   $('copy-backup').title = state.sync?.backup || '复制最近一次备份路径';
 }
 function switchMode(mode) {
-  if (mode === 'sqlite' && (!state.sync || local.provider === 'claude')) return;
-  if (mode === 'recovery' && local.provider === 'claude') return;
+  if (mode === 'sqlite' && (!state.sync || local.provider !== 'codex')) return;
+  if (mode === 'recovery' && local.provider !== 'codex') return;
   if (mode === 'ignored' && local.mode !== 'ignored') local.lastDataMode = local.mode;
   local.mode = mode;
   closeProjectMenu();
@@ -605,6 +609,8 @@ async function backupCurrentSession() {
   if (!state.sync || state.busy) return;
   if (!await confirmAction('备份当前会话？', local.provider === 'claude' ?
     '备份 Claude 会话 JSONL、已有项目索引和输入历史。未保存的编辑不在这次备份内；不会修改会话。' :
+    local.provider === 'antigravity' ?
+    '备份 Antigravity (Gemini) 会话数据库及当前快照。未保存的编辑不在这次备份内；不会修改会话。' :
     '备份磁盘上的 JSONL、关联数据库和继承记录。未保存的编辑不在这次备份内；不会修改会话。', '创建备份')) return;
   state.busy = true; renderStatus();
   try {
@@ -676,6 +682,8 @@ async function restoreBackup(backup) {
   if (dirty()) { toast('当前有未保存编辑，请先保存或重新读取后再恢复。'); return; }
   if (!await confirmAction('恢复这条会话的历史？', local.provider === 'claude' ?
     '恢复所选 Claude 会话的 JSONL 并更新本地索引。恢复前会再次备份当前状态；请先退出 Claude Code。' :
+    local.provider === 'antigravity' ?
+    '恢复所选 Antigravity (Gemini) 会话数据库并同步本地摘要与搜索索引。恢复前会再次备份当前状态；请先关闭该对话或退出 Antigravity。' :
     '恢复备份的 JSONL 并重建该会话索引。恢复前会再次备份当前状态，不恢复其他会话。停止并关闭 Codex 中的目标会话后再操作。', '恢复备份')) return;
   state.busy = true; renderStatus();
   try {
@@ -1308,10 +1316,48 @@ async function openChat(id) {
   } catch (error) { toast(`无法读取聊天：${error.message}`); }
   finally { state.busy = false; renderStatus(); }
 }
+async function createEditedCopy(attempt) {
+  let created = null;
+  try {
+    created = await api('/api/copy', attempt);
+    const data = await api('/api/open?' + new URLSearchParams({ id: created.threadId }));
+    await readFile(new File([data.source], data.name), null,
+      { id: created.threadId, provider: local.provider, version: data.version, info: data.info,
+        inherited: data.inherited || [], backup: created.backupPath });
+    local.tableRequest++; local.tableOffset = 0; local.row = null;
+    $('db-row-detail').textContent = '未选择数据行';
+    await refreshChats();
+    toast('已保存独立新会话，原会话保持不变。' + (created.resumeCommand ? `继续命令：${created.resumeCommand}` : ''));
+  } catch (copyError) {
+    toast(created ? `副本已创建，但打开失败：${copyError.message}。副本 ID：${created.threadId}` :
+      `保存独立副本失败：${copyError.message}。当前草稿仍保留。`);
+  }
+}
+async function saveAsNewSession() {
+  if (!state.sync || state.busy) return;
+  let source;
+  try { source = validatedText(); } catch (error) { toast(error.message); return; }
+  const label = local.provider === 'claude' ? 'Claude Code' :
+    local.provider === 'antigravity' ? 'Antigravity (Gemini)' : 'Codex';
+  if (!await confirmAction(`基于当前会话创建新 ${label} 会话？`,
+    '将把当前内容（含未保存编辑）保存为一条独立的新会话，保留用户、助手和工具记录，不会修改原会话。原会话在读取后追加的内容不会包含在新会话中。创建完成后会自动打开新会话。',
+    '创建新会话')) return;
+  state.busy = true; renderStatus();
+  const attempt = { id: state.sync.id, version: state.sync.version, source, provider: local.provider,
+    baselineSource: state.baseline, mirror: $('mirror-messages').checked };
+  try {
+    await createEditedCopy(attempt);
+  } finally {
+    state.busy = false; render();
+  }
+}
 async function saveSynced(source) {
   const claude = local.provider === 'claude';
-  if (!await confirmAction(claude ? '保存 Claude Code 聊天？' : '同步保存 JSONL 和 SQLite？',
+  const antigravity = local.provider === 'antigravity';
+  if (!await confirmAction(
+    claude ? '保存 Claude Code 聊天？' : antigravity ? '保存 Antigravity (Gemini) 聊天？' : '同步保存 JSONL 和 SQLite？',
     claude ? '将保存会话 JSONL、修复删除后的消息链及工具关联，并更新已有项目索引和匹配的输入历史。派生请求快照会清理，原数据自动备份。请先退出 Claude Code，正在运行或文件已变化时会拒绝写入。' :
+    antigravity ? '将写回 Antigravity (Gemini) 会话数据库（保留思考签名、附件与工具调用）、重排步骤索引并同步摘要与搜索索引，原数据库自动备份。请先关闭该对话或退出 Antigravity，正在使用或数据已变化时会拒绝写入。' :
     `将写入 ${state.name}，重新编号 ordinal，并重建这条聊天的 SQLite 索引。${$('mirror-messages').checked ? '同 ID 的单段文本消息副本和删除也会联动。' : ''}原文件和数据库将自动备份；Codex 正在使用该聊天或数据已发生变化时会拒绝写入。`, '同步保存')) return;
   state.busy = true; renderStatus();
   const attempt = { id: state.sync.id, version: state.sync.version, source, provider: local.provider,
@@ -1330,22 +1376,8 @@ async function saveSynced(source) {
     if (error.code !== 'writer_locked') {
       toast(`同步失败：${error.message}`);
     } else if (await confirmAction('同步失败，保存副本？',
-      `${claude ? 'Claude Code 仍在运行' : 'Codex 正在使用这条聊天'}，原会话尚未写入。将把本次编辑的完整草稿保存为新会话，保留用户、助手和工具记录，不修改原会话。原会话在读取后追加的内容不会包含在副本中。取消后保留当前草稿。`, '保存独立副本')) {
-      let created = null;
-      try {
-        created = await api('/api/copy', attempt);
-        const data = await api('/api/open?' + new URLSearchParams({ id: created.threadId }));
-        await readFile(new File([data.source], data.name), null,
-          { id: created.threadId, provider: local.provider, version: data.version, info: data.info,
-            inherited: data.inherited || [], backup: created.backupPath });
-        local.tableRequest++; local.tableOffset = 0; local.row = null;
-        $('db-row-detail').textContent = '未选择数据行';
-        await refreshChats();
-        toast('已保存独立编辑副本，原会话保持不变。' + (created.resumeCommand ? `继续命令：${created.resumeCommand}` : ''));
-      } catch (copyError) {
-        toast(created ? `副本已创建，但打开失败：${copyError.message}。副本 ID：${created.threadId}` :
-          `保存独立副本失败：${copyError.message}。当前草稿仍保留。`);
-      }
+      `${claude ? 'Claude Code 仍在运行' : antigravity ? 'Antigravity 正在使用这条对话' : 'Codex 正在使用这条聊天'}，原会话尚未写入。将把本次编辑的完整草稿保存为新会话，保留用户、助手和工具记录，不修改原会话。原会话在读取后追加的内容不会包含在副本中。取消后保留当前草稿。`, '保存独立副本')) {
+      await createEditedCopy(attempt);
     } else {
       toast('已取消保存独立副本，当前草稿仍保留。');
     }
@@ -1503,7 +1535,7 @@ async function changeProvider(provider, initial = false) {
   local.provider = provider;
   $('toast').hidden = true;
   $('provider-select').value = provider;
-  $('provider-title').textContent = provider === 'claude' ? 'Claude' : 'Codex';
+  $('provider-title').textContent = provider === 'claude' ? 'Claude' : provider === 'antigravity' ? 'Antigravity' : 'Codex';
   try { localStorage.setItem('chat-sync-provider', provider); } catch {}
   Object.assign(state, { opened: false, name: '', handle: null, source: '', baseline: '', selected: -1,
     rows: [], view: 'record', page: 0, draft: null, undo: [], redo: [], sync: null, typeFilter: '', busy: true });

@@ -30,6 +30,20 @@
     return /^\s*<(environment_context|external_codex_apps_open_page|turn_aborted|permissions|collaboration_mode|user_instructions)(?:[>\s])/.test(text);
   }
   function readMessages(rows) {
+    if (rows.some(row => typeof row.value?.stepType === 'number' &&
+        ['user', 'assistant', 'tool', 'agent_message'].includes(row.value?.type))) {
+      return rows.flatMap((row, rowIndex) => {
+        const record = row.value;
+        if (!['user', 'assistant'].includes(record?.type) || typeof record.stepType !== 'number') return [];
+        const text = typeof record.text === 'string' ? record.text : '';
+        if (!text.trim()) return [];
+        const id = record.stepId || String(record.idx ?? rowIndex);
+        return [{ key: `${record.type}:${id}:${record.idx ?? rowIndex}`, recordId: id,
+          role: record.type, text: displayText(text), originalText: text.trim(), phase: '',
+          timestamp: record.timestamp || '', turn: '', rowIndex, sourceRows: [rowIndex],
+          lastRow: rowIndex, priority: 3, kind: 'antigravity', format: 'antigravity' }];
+      });
+    }
     if (rows.some(row => ['user', 'assistant'].includes(row.value?.type) && row.value?.message)) {
       return rows.flatMap((row, rowIndex) => {
         const record = row.value;
@@ -105,6 +119,10 @@
     return String(text).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
   }
   function textReference(record) {
+    if (['user', 'assistant'].includes(record?.type) && typeof record.stepType === 'number' && typeof record.text === 'string') {
+      return { target: record, role: record.type, id: record.stepId || String(record.idx ?? ''),
+        property: 'text', text: record.text, turn: '', phase: '', format: 'antigravity' };
+    }
     if (['user', 'assistant'].includes(record?.type) && record.message) {
       const value = record.message.content;
       const text = typeof value === 'string' ? value : Array.isArray(value) ?
@@ -159,6 +177,12 @@
     if (typeof text !== 'string' || !text.trim()) throw new Error('消息文本不能为空；删除记录请使用原始数据视图。');
     const canonical = textReference(rows[message.rowIndex]?.value);
     if (!canonical) throw new Error('原始消息已发生变化。');
+    if (canonical.format === 'antigravity') {
+      if (canonical.id !== message.recordId || canonical.role !== message.role) throw new Error('Antigravity 消息身份已发生变化。');
+      const copy = JSON.parse(JSON.stringify(rows[message.rowIndex].value));
+      replaceReferenceText(textReference(copy), text);
+      return { updates: new Map([[message.rowIndex, copy]]), relatedCount: 1 };
+    }
     if (canonical.format === 'claude') {
       if (canonical.id !== message.recordId || canonical.role !== message.role) throw new Error('Claude 消息身份已发生变化。');
       const copy = JSON.parse(JSON.stringify(rows[message.rowIndex].value));

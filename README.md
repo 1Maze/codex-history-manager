@@ -1,12 +1,12 @@
-# Codex / Claude Code History Manager
+# Codex / Claude Code / Antigravity (Gemini) History Manager
 
-本地 Codex 与 Claude Code 聊天记录管理工具：阅读对话、定位 JSONL 原始数据、修改文字、删除记录和备份恢复。Codex 使用原生 SQLite 投影；Claude Code 使用独立的 JSONL 消息链校验与本地索引更新。
+本地 Codex、Claude Code 与 Antigravity (Gemini) 聊天记录管理工具：阅读对话、定位原始记录、修改文字、删除记录和备份恢复。Codex 使用原生 SQLite 投影；Claude Code 使用独立的 JSONL 消息链校验与本地索引更新；Antigravity (Gemini) 使用无损 Protobuf 线格式修补本地 SQLite 会话数据库并同步摘要与全文搜索索引。
 
 **数据保留在自己的电脑上，服务只监听 `127.0.0.1`。本项目不是公共聊天服务，不会自动上传聊天记录。**
 
 ## 功能
 
-- 左侧“来源”切换 Codex / Claude Code；项目排序和忽略列表分别保存，切换前保护未保存草稿。
+- 左侧“来源”切换 Codex / Claude Code / Antigravity (Gemini)；项目排序和忽略列表分别保存，切换前保护未保存草稿。
 - 对话页显示用户发言和助手文字，隐藏工具、推理和环境上下文，合并重复消息，支持 Markdown 和长消息展开。
 - “我的发言”列表、右侧刻度和预览支持跳转，文件代码图标定位 JSONL 原始行。
 - 分支会话可读取继承窗口，定位继承消息时打开实际保存它的父会话。
@@ -18,6 +18,7 @@
 - 顶部橡皮擦图标批量删除当前文件中包含 `safeguards` 或 `cyber` 的记录，以及 `isMeta: true` 的特定隐藏拦截历史提示，确认前预览数量与内容，支持撤销。
 - SQLite 页检查会话元数据、轮次、消息和投影游标，并定位对应原始事件。
 - 同步保存提供文件锁、外部修改检测、原生索引重建、备份、异常回滚和恢复日志。
+- 顶部 **另存为新会话** 按钮支持在任意时刻基于当前会话（含未保存编辑）直接生成独立新会话，适用于 Codex、Claude Code 与 Antigravity (Gemini)，不会修改原会话；同步保存遇到会话写锁时同样可选择转为独立副本。
 
 ## 运行要求
 
@@ -62,6 +63,22 @@ Claude Code 目录按 `--claude-home`、`CLAUDE_CONFIG_DIR`、`~/.claude` 的顺
 ```sh
 python3 server.py --claude-home /absolute/path/to/claude-config
 ```
+
+Antigravity (Gemini) 目录按 `--antigravity-home`、`ANTIGRAVITY_HOME`、`~/.gemini/antigravity` 的顺序确定：
+
+```sh
+python3 server.py --antigravity-home /absolute/path/to/antigravity
+```
+
+## Antigravity (Gemini)
+
+切换左侧来源到 **Antigravity (Gemini)** 后，项目列表按工作区目录分组展示 `conversations/*.db` 主会话（子代理会话不会混成主会话）。
+
+- 对话页可直接编辑用户发言和 Gemini 助手回复文字；工具调用、思考摘要与加密思考签名不会伪装成普通发言，编辑文字时无损保留附件、工具调用和思考签名。
+- 原始数据页将每个 Protobuf 步骤投影为 JSONL 记录，支持单条/批量删除、删除之前/之后、关键词清理、修改文本及工具输出，以及撤销和重做。
+- 删除步骤时自动重排 `steps.idx`、更新步骤元数据中的步骤编号、重映射 `gen_metadata` 与 `executor_metadata`，勾选“关联消息”时自动清理被删除助手步骤对应的孤立工具结果，并同步更新 `conversation_summaries.db` 摘要与 `conversations_fts` 全文检索索引。
+- 写回前会检查 `presence/<id>.lock` 文件锁和会话运行状态；若目标会话正在 Antigravity 中打开或运行，将拒绝原地覆盖并允许保存为独立编辑副本。
+- 备份在 `<ANTIGRAVITY_HOME>/backups/chat-sync-workbench/`，通过 SQLite 在线备份 API 保存完整数据库与快照，支持恢复和单个备份删除。
 
 ## Claude Code
 

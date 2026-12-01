@@ -1,8 +1,8 @@
 """Claude Code JSONL editing, with independent backups and no model invocations."""
 
 import contextlib
+import ctypes
 import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import subprocess
 import threading
 import uuid
 
-from store import StoreError, atomic_write, encode, fingerprint, jsonl_lines
+from store import StoreError, atomic_write, encode, fingerprint, jsonl_lines, try_lock_file, unlock_file
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
 
 
@@ -343,13 +343,19 @@ class ClaudeStore:
                 data = json.loads(self.read(marker))
                 pid = data.get("pid")
                 if isinstance(pid, int) and pid > 0:
-                    try:
-                        os.kill(pid, 0)
-                        return True
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        return True
+                    if os.name == "nt":
+                        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                        if handle:
+                            ctypes.windll.kernel32.CloseHandle(handle)
+                            return True
+                    else:
+                        try:
+                            os.kill(pid, 0)
+                            return True
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            return True
             except (ValueError, TypeError, OSError):
                 raise StoreError("Claude 活动会话标记不可读，拒绝写入。", 409)
         if self.check_processes:
@@ -375,13 +381,13 @@ class ClaudeStore:
         self.home.mkdir(parents=True, exist_ok=True)
         with (self.home / ".history-manager.lock").open("a+b") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try_lock_file(lock)
             except BlockingIOError:
                 raise StoreError("Claude 历史正在被本工具修改，请稍后重试。", 409)
             try:
                 yield
             finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                unlock_file(lock)
 
     def baseline(self, identifier, version):
         value = self.snapshots.get(version)

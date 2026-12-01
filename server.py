@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from store import ChatStore, StoreError, encode
 from recovery import RecoveryService
 from claude_store import ClaudeStore
+from antigravity_store import AntigravityStore
 
 
 STATIC = Path(__file__).parent / "static"
@@ -24,17 +25,20 @@ ASSETS = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, claude_store=None):
+    def __init__(self, address, store, claude_store=None, antigravity_store=None):
         super().__init__(address, Handler)
         self.store = store
         self.recovery = RecoveryService(store) if store is not None else None
         self.claude = claude_store or ClaudeStore()
+        self.antigravity = antigravity_store or AntigravityStore()
         self.token = secrets.token_urlsafe(32)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
     def provider(self, name):
         if name == "claude":
             return self.claude, self.claude
+        if name == "antigravity":
+            return self.antigravity, self.antigravity
         if name != "codex":
             raise StoreError("未知的聊天来源。")
         if self.store is None:
@@ -83,15 +87,30 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             self.security(False, allow_navigation=parsed.path in ("/", "/index.html"))
             if parsed.path == "/api/bootstrap":
+                claude_ok = self.server.claude.projects.is_dir()
+                ag_ok = self.server.antigravity.available()
+                default_provider = (
+                    "codex" if self.server.store
+                    else "antigravity" if ag_ok
+                    else "claude" if claude_ok
+                    else "codex"
+                )
+                home = (
+                    self.server.store.home if self.server.store
+                    else self.server.antigravity.home if ag_ok
+                    else self.server.claude.home
+                )
                 return self.respond(200, {
                     "token": self.server.token,
-                    "home": str(self.server.store.home if self.server.store else self.server.claude.home),
+                    "home": str(home),
                     "databases": [str(self.server.store.state_db), str(self.server.store.history_db)] if self.server.store else [],
-                    "defaultProvider": "codex" if self.server.store else "claude",
+                    "defaultProvider": default_provider,
                     "providers": [
                         {"id": "codex", "label": "Codex", "available": self.server.store is not None},
-                        {"id": "claude", "label": "Claude Code", "available": self.server.claude.projects.is_dir(),
+                        {"id": "claude", "label": "Claude Code", "available": claude_ok,
                          "home": str(self.server.claude.home)},
+                        {"id": "antigravity", "label": "Antigravity (Gemini)", "available": ag_ok,
+                         "home": str(self.server.antigravity.home)},
                     ],
                 })
             if parsed.path.startswith("/api/"):
@@ -103,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
                 offset = max(0, int(args.get("offset", 0)))
                 limit = min(100, max(1, int(args.get("limit", 30))))
                 if parsed.path == "/api/threads":
-                    if provider == "claude":
+                    if provider in ("claude", "antigravity"):
                         sidebar = store.sidebar(args.get("q", ""), limit=1000000)
                         rows = [r for g in sidebar["groups"] for r in g["threads"]]
                         result = {"rows": rows[offset:offset + limit], "total": len(rows)}
@@ -121,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif parsed.path == "/api/table":
                     if provider == "claude":
                         raise StoreError("Claude Code 使用 JSONL，不提供 Codex SQLite 视图。")
+                    if provider == "antigravity":
+                        raise StoreError("Antigravity 使用专用 Protobuf 数据库，请在对话或原始数据视图中编辑。")
                     result = store.table(thread_id, args.get("table", ""),
                                                      offset, limit)
                 elif parsed.path == "/api/backups":
@@ -158,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             store, maintenance = self.server.provider(provider)
             if provider == "claude" and route.startswith("/api/recovery/"):
                 raise StoreError("Claude Code 当前提供编辑、删除、备份和恢复，不提供 Codex 对话截选。")
+            if provider == "antigravity" and route.startswith("/api/recovery/"):
+                raise StoreError("Antigravity 当前提供编辑、删除、备份和恢复，不提供 Codex 对话截选。")
             if route == "/api/save":
                 result = store.save(body.get("id"), body.get("version"),
                                                body.get("source"), body.get("mirror", True))
@@ -186,10 +209,16 @@ def main():
     parser.add_argument("--home", default=None)
     parser.add_argument("--port", type=int, default=5189)
     parser.add_argument("--claude-home", default=None)
+    parser.add_argument("--antigravity-home", default=None)
     args = parser.parse_args()
     home = Path(args.home or os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
     codex = ChatStore(home) if (home / "state_5.sqlite").is_file() and (home / "thread_history_1.sqlite").is_file() else None
-    server = LocalServer(("127.0.0.1", args.port), codex, ClaudeStore(args.claude_home))
+    server = LocalServer(
+        ("127.0.0.1", args.port),
+        codex,
+        ClaudeStore(args.claude_home),
+        AntigravityStore(args.antigravity_home),
+    )
     print(server.origin, flush=True)
     try:
         server.serve_forever()

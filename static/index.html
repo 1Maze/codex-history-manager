@@ -19,6 +19,7 @@
     <button id="toggle-chats" class="icon-button" title="显示或隐藏聊天列表" aria-label="显示或隐藏聊天列表"><i data-lucide="panel-left"></i></button>
     <button id="open" class="button" title="打开普通 JSONL 文件（不关联 SQLite）"><i data-lucide="folder-open"></i><span>打开文件</span></button>
     <button id="save" class="button primary" disabled><i data-lucide="save"></i><span>保存原文件</span></button>
+    <button id="save-copy" class="button" title="基于当前会话（含未保存编辑）创建独立新会话，不修改原会话" disabled><i data-lucide="file-plus"></i><span>另存为新会话</span></button>
     <button id="save-as" class="icon-button" title="另存为" aria-label="另存为" disabled><i data-lucide="download"></i></button>
     <button id="manual-backup" class="icon-button" title="备份当前会话的磁盘数据" aria-label="备份当前会话" disabled><i data-lucide="archive"></i></button>
     <button id="open-backups" class="icon-button" title="备份管理" aria-label="备份管理"><i data-lucide="history"></i></button>
@@ -46,7 +47,7 @@
   </div>
   <div class="workspace">
   <aside id="chats-panel" class="chats-panel">
-    <label class="provider-switch"><span>来源</span><select id="provider-select" aria-label="聊天来源"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></label>
+    <label class="provider-switch"><span>来源</span><select id="provider-select" aria-label="聊天来源"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="antigravity">Antigravity (Gemini)</option></select></label>
     <div class="panel-heading"><h2>项目</h2><span id="chat-total" class="count">0</span><div class="project-controls"><button id="expand-all-projects" class="icon-button" title="展开全部项目" aria-label="展开全部项目"><i data-lucide="chevrons-up-down"></i></button><button id="collapse-all-projects" class="icon-button" title="收起全部项目" aria-label="收起全部项目"><i data-lucide="chevrons-down-up"></i></button><button id="refresh-chats" class="icon-button" title="刷新项目和聊天" aria-label="刷新项目和聊天"><i data-lucide="refresh-cw"></i></button></div></div>
     <label class="search"><i data-lucide="search"></i><input id="chat-search" placeholder="标题、ID、项目..." aria-label="搜索聊天"></label>
     <div id="project-search-scope" class="project-search-scope" hidden><i data-lucide="folder-search"></i><span id="project-search-name"></span><button id="clear-project-scope" class="icon-button" title="退出项目内搜索" aria-label="退出项目内搜索"><i data-lucide="x"></i></button></div>

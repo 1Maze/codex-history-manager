@@ -133,12 +133,36 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertEqual(self.request("/api/open?provider=unrecognized", headers)[0], 400)
 
 
+    def test_antigravity_routes_do_not_call_codex_or_claude(self):
+        self.server.antigravity = Mock()
+        self.server.claude = Mock()
+        self.server.antigravity.open.return_value = {"source": "Antigravity"}
+        self.server.antigravity.save.return_value = {"saved": True}
+        headers = {"Origin": self.server.origin, "X-Chat-Sync-Token": self.server.token,
+                   "Content-Type": "application/json"}
+        status, body = self.request("/api/open?provider=antigravity&id=conv-1", headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["source"], "Antigravity")
+        self.store.open.assert_not_called()
+        self.server.claude.open.assert_not_called()
+        status, _ = self.request("/api/save", headers, "POST", json.dumps({
+            "provider": "antigravity", "id": "conv-1", "source": "draft", "version": "v1"}))
+        self.assertEqual(status, 200)
+        self.server.antigravity.save.assert_called_once_with("conv-1", "v1", "draft", True)
+        self.store.save.assert_not_called()
+        self.assertEqual(self.request("/api/table?provider=antigravity&id=conv-1", headers)[0], 400)
+        self.assertEqual(self.request("/api/recovery/preview", headers, "POST", json.dumps({
+            "provider": "antigravity", "id": "conv-1"}))[0], 400)
+
     def test_backup_deletion_guards_and_provider_isolation(self):
         self.server.recovery = Mock()
         self.server.claude = Mock()
+        self.server.antigravity = Mock()
         headers = {"Origin": self.server.origin, "X-Chat-Sync-Token": self.server.token,
                    "Content-Type": "application/json"}
-        for provider, maintenance in (("codex", self.server.recovery), ("claude", self.server.claude)):
+        for provider, maintenance in (("codex", self.server.recovery),
+                                      ("claude", self.server.claude),
+                                      ("antigravity", self.server.antigravity)):
             maintenance.delete_backup.return_value = {"deleted": "fixture-backup"}
             body = json.dumps({"provider": provider, "backupId": "fixture-backup"})
             for extra in ({"Origin": "https://attacker.invalid"}, {"Origin": ""},

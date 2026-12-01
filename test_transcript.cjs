@@ -80,4 +80,18 @@ assert.equal(claudeEdit.updates.get(2).message.content[1].text, 'edited Claude a
 assert.deepEqual(claudeEdit.updates.get(2).message.content[0], claudeRows[2].value.message.content[0]);
 assert.deepEqual(claudeEdit.updates.get(2).message.content[2], claudeRows[2].value.message.content[2]);
 assert.equal(claudeRows[2].value.message.content[1].text, 'Claude answer');
+const agRows = [
+  { value: { type: 'user', idx: 0, stepType: 14, stepId: 'u-0', role: 'user', text: 'Gemini question', attachments: 1 } },
+  { value: { type: 'assistant', idx: 1, stepType: 15, stepId: 'a-1', role: 'assistant', text: '', toolCalls: [{ id: 'c1', name: 'read_file' }] } },
+  { value: { type: 'tool', idx: 2, stepType: 132, stepId: 't-2', callId: 'c1', toolName: 'read_file', output: 'tool data' } },
+  { value: { type: 'assistant', idx: 3, stepType: 15, stepId: 'a-3', role: 'assistant', text: 'Gemini answer', thinking: 'hidden thought', hasSignature: true } },
+];
+const agMessages = transcript.readMessages(agRows);
+assert.deepEqual(agMessages.map(message => message.text), ['Gemini question', 'Gemini answer']);
+const agEdit = transcript.editMessage(agRows, agMessages[1], 'edited Gemini answer');
+assert.equal(agEdit.updates.size, 1);
+assert.equal(agEdit.updates.get(3).text, 'edited Gemini answer');
+assert.equal(agEdit.updates.get(3).thinking, 'hidden thought');
+assert.equal(agEdit.updates.get(3).hasSignature, true);
+assert.equal(agRows[3].value.text, 'Gemini answer');
 console.log('PASS: canonical message extraction, raw-row mapping, duplicate suppression, context/tool/reasoning filtering, legacy messages, safe Markdown.');

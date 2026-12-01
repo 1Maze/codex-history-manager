@@ -40,6 +40,8 @@ def _snapshot_name(path, size, modified, changed):
             text = ""
             if record.get("type") == "user" and isinstance(record.get("message"), dict):
                 text = _content_text(record["message"].get("content"))
+            elif record.get("type") == "user" and isinstance(record.get("text"), str) and isinstance(record.get("stepType"), int):
+                text = record["text"]
             elif record.get("type") == "event_msg":
                 item = payload.get("item")
                 if payload.get("type") == "user_message":
