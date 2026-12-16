@@ -111,6 +111,8 @@ CLI 不可用时不能完成原生索引重建。查看数据不需要模型 API
 
 选择项目和会话进入对话页。“我的发言”和右侧刻度提供跳转；文件代码图标选中原始记录。长消息可展开，不改变文件。
 
+文件名右侧的终端图标可复制继续当前会话的 CLI 命令，悬停可预览。支持 Codex 和 Claude Code，自动带上原项目目录并转义路径中的特殊字符；普通文件和 Antigravity 不显示。复制不保存或执行命令，CLI 读取的是磁盘上已保存的记录。
+
 每条消息的铅笔图标可直接编辑发言或助手文字，**保存修改** 仍经过确认、备份和 SQLite 同步流程，不必跳转到原始数据。取消编辑不改变草稿，编辑时也可用保存快捷键。
 
 **原始数据** 页提供编辑；**SQLite** 页检查：
@@ -251,6 +253,7 @@ node test_inline_edit.cjs
 node test_delete_before.cjs
 node test_backup_recovery.cjs
 node test_backup_management.cjs
+node test_resume_command.cjs
 node test_save_copy.cjs
 node test_delete_keywords.cjs
 node test_segments.cjs

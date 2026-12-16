@@ -166,6 +166,7 @@ footer>div{min-width:0}#save-status{min-width:0;overflow:hidden;text-overflow:el
 #history-source-dialog{width:min(780px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100dvh - 32px);padding:16px}
 .history-source-heading{display:flex;align-items:flex-start;gap:12px}
 .history-source-heading h2{flex:1;min-width:0;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+.filename{flex:1}.filename>svg{flex-shrink:0}.filename #filename{min-width:0}
 .provider-switch{display:flex;align-items:center;gap:10px;padding:12px 18px 0;color:#667580;font-size:12px}
 .provider-switch select{flex:1;min-width:0;height:32px;border:1px solid #dfe3e7;border-radius:4px;background:white;padding:0 8px;font-size:13px;color:#28383e}
 .brand h1 b{font-weight:600}

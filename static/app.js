@@ -557,6 +557,18 @@ async function api(path, body) {
     { status: response.status, code: data.code });
   return data;
 }
+function resumeCommand() {
+  const metadata = state.sync?.info?.metadata;
+  if (!metadata) return '';
+  const provider = state.sync.provider;
+  const id = provider === 'claude' ? metadata.sessionId : metadata.id;
+  if (!['codex', 'claude'].includes(provider) || typeof id !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return '';
+  const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const command = provider === 'claude' ? `claude --resume ${id}` : `codex resume ${id}`;
+  return typeof metadata.cwd === 'string' && metadata.cwd ?
+    `cd -- ${quote(metadata.cwd)} && ${command}` : command;
+}
 function renderSyncInfo() {
   const info = state.sync?.info;
   const labels = { aligned: '偏移一致', ahead: '索引超出文件', behind: '索引待更新', missing: '尚无索引',
@@ -568,6 +580,10 @@ function renderSyncInfo() {
     `${info.counts?.messages || 0} 条消息 · ${info.fileBytes.toLocaleString()} B` :
     `${(info.projection?.next_rollout_byte_offset ?? 0).toLocaleString()} / ${info.fileBytes.toLocaleString()} B` : '';
   $('filename').title = info?.path || state.name;
+  const command = resumeCommand();
+  $('copy-resume').hidden = !command;
+  $('copy-resume').disabled = state.busy;
+  $('copy-resume').title = command ? `复制继续会话命令：${command}` : '复制继续会话命令';
   $('sync-bar').title = info?.metadata.id || '';
   $('open-parent').hidden = !info?.historyBase?.thread_id;
   $('open-parent').disabled = state.busy;
@@ -1463,6 +1479,14 @@ $('jsonl-mode').onclick = () => switchMode('jsonl');
 $('sqlite-mode').onclick = () => { if (!finishDraft()) return; switchMode('sqlite'); loadTable(); };
 $('reload-chat').onclick = () => openChat(state.sync.id);
 $('open-parent').onclick = () => openChat(state.sync.info.historyBase.thread_id);
+$('copy-resume').onclick = async () => {
+  const command = resumeCommand();
+  if (!command || state.busy) return;
+  try {
+    await navigator.clipboard.writeText(command);
+    toast('继续会话命令已复制，将读取磁盘上已保存的记录。');
+  } catch { toast('无法访问剪贴板，请检查浏览器权限。'); }
+};
 $('copy-backup').onclick = async () => {
   try { await navigator.clipboard.writeText(state.sync.backup); toast('备份路径已复制。'); }
   catch { toast('无法访问剪贴板。'); }
