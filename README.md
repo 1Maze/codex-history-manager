@@ -33,6 +33,8 @@
 
 Codex 数据库结构和原生解析器必须兼容。当前版本不会自动发现其他数据库版本或自定义 `sqlite_home` 目录；校验失败时拒绝写入。仅使用 Claude Code 时不需要 Codex CLI 或 SQLite 数据库。
 
+Windows 路径比较兼容数据库中的 `\\?\C:\...` 与 `C:\...`，以及 `\\?\UNC\server\share\...` 与普通 UNC 路径。此兼容仅统一目录、继承历史和副本路径比较，文件读写保留原始长路径格式，不改数据库中的路径；不代表完整的 Windows 端到端兼容验证。
+
 ## 快速开始
 
 ```sh
@@ -230,6 +232,7 @@ python3 -m unittest -v test_recovery.py
 python3 -m unittest -v test_server.py
 python3 -m unittest -v test_claude_store.py
 python3 -m unittest -v test_backup_management.py
+python3 -m unittest -v test_windows_paths.py
 node --check static/app.js
 node test_transcript.cjs
 ```

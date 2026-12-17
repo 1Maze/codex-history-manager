@@ -180,7 +180,8 @@ class StoreTests(unittest.TestCase):
     def test_database_change_rejected(self):
         opened = self.store.open(THREAD)
         with connect(self.store.history_db) as db:
-            db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (THREAD, 42, 1))
+            db.execute("INSERT INTO thread_history_projection_state "
+                       "(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)", (THREAD, 42, 1))
         with self.assertRaisesRegex(StoreError, "SQLite 已被外部修改"):
             self.store.save(THREAD, opened["version"], opened["source"])
 
@@ -309,7 +310,8 @@ class StoreTests(unittest.TestCase):
     def test_does_not_delete_other_threads_cache(self):
         other = "other-fixture-thread"
         with connect(self.store.history_db) as db:
-            db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (other, 42, 7))
+            db.execute("INSERT INTO thread_history_projection_state "
+                       "(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)", (other, 42, 7))
         opened = self.store.open(THREAD)
         self.store.save(THREAD, opened["version"], opened["source"])
         with connect(self.store.history_db, True) as db:
@@ -364,8 +366,10 @@ class StoreTests(unittest.TestCase):
             self.assertIn("segment 1 question", opened["inherited"][1]["source"])
             self.assertTrue(all(source["readOnly"] for source in opened["inherited"]))
             with connect(store.history_db) as db:
-                db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (THREAD, 42, 1))
-                db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (SEGMENT, 63, 7))
+                db.execute("INSERT INTO thread_history_projection_state "
+                           "(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)", (THREAD, 42, 1))
+                db.execute("INSERT INTO thread_history_projection_state "
+                           "(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)", (SEGMENT, 63, 7))
             opened = store.open(THREAD)
             before = [path.read_bytes() for path in paths]
             saved = store.save(THREAD, opened["version"], opened["source"])

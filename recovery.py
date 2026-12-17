@@ -10,7 +10,7 @@ import tempfile
 import uuid
 
 from store import (StoreError, HISTORY_TABLES, atomic_write, backup_database,
-                   connect, encode, fingerprint, jsonl_lines, linked_messages)
+                   connect, encode, fingerprint, jsonl_lines, linked_messages, path_key)
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
 
 
@@ -590,7 +590,8 @@ class RecoveryService:
         if len(projection) != 1 or projection[0]["next_rollout_byte_offset"] != len(source):
             raise StoreError("独立副本索引校验失败，未注册。", 503)
         check_source()
-        destination = store.home / "sessions" / native_path.relative_to(home / "sessions")
+        relative = path_key(native_path.resolve()).relative_to(path_key((home / "sessions").resolve()))
+        destination = store.home / "sessions" / Path(*relative.parts)
         destination.parent.mkdir(parents=True, exist_ok=True)
         row["rollout_path"] = str(destination)
         install = store.recovery_root / ("copy-" + new_id)

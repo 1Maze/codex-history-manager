@@ -13,7 +13,7 @@ try:
 except ImportError:
     msvcrt = None
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import queue
 import re
 import shutil
@@ -41,6 +41,19 @@ class StoreError(Exception):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+def path_key(path):
+    """Compare resolved Windows paths without changing their I/O spelling."""
+    if not isinstance(path, PureWindowsPath):
+        return path
+    value = str(path)
+    if value[:8].lower() == "\\\\?\\unc\\":
+        value = "\\\\" + value[8:]
+    elif (value.startswith("\\\\?\\") and len(value) >= 7
+          and value[4].isascii() and value[4].isalpha() and value[5:7] == ":\\"):
+        value = value[4:]
+    return PureWindowsPath(value)
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -361,7 +374,7 @@ class ChatStore:
 
     def rollout_path(self, value):
         path = Path(value).expanduser().resolve()
-        if not any(path.is_relative_to((self.home / directory).resolve())
+        if not any(path_key(path).is_relative_to(path_key((self.home / directory).resolve()))
                    for directory in ("sessions", "archived_sessions")):
             raise StoreError("聊天记录不在当前 Codex 的 sessions 目录内。")
         if not path.is_file():
@@ -494,7 +507,7 @@ class ChatStore:
         if meta is None:
             with path.open("rb") as handle:
                 meta = json.loads(handle.readline())["payload"]
-        visited = {path}
+        visited = {path_key(path)}
         parents = []
         index, metadata_cache, total = None, {}, 0
         while meta.get("history_base"):
@@ -507,9 +520,9 @@ class ChatStore:
             if index is None:
                 index = self.segment_paths()
             parent_path = self.history_path(parent_id, index)
-            if parent_path in visited:
+            if path_key(parent_path) in visited:
                 raise StoreError(f"聊天历史文件的继承引用存在循环：{parent_path.name}。", 409)
-            visited.add(parent_path)
+            visited.add(path_key(parent_path))
             with parent_path.open("rb") as handle:
                 meta = json.loads(handle.readline())["payload"]
                 size = handle.seek(0, os.SEEK_END)
@@ -538,7 +551,7 @@ class ChatStore:
             parents.append({"id": parent_id, "path": parent_path, "data": raw,
                             "ownerId": owner_id, "metadata": parent_metadata,
                             "readOnly": parent_metadata is None or
-                            Path(parent_metadata["rollout_path"]).expanduser().resolve() != parent_path,
+                            path_key(Path(parent_metadata["rollout_path"]).expanduser().resolve()) != path_key(parent_path),
                             "prefixHash": fingerprint(raw), "end": end})
         return parents
 
