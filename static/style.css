@@ -203,6 +203,12 @@ footer>div{min-width:0}#save-status{min-width:0;overflow:hidden;text-overflow:el
 .recovery-turn>div{min-width:0}
 .recovery-turn small{display:block;font-size:11px;margin-top:5px;opacity:.8}
 .recovery-turn.selected{background:#e7f2ee;color:#225944}
+.has-safeguard{box-shadow:inset 3px 0 #d97706}
+.conversation-message.assistant.has-safeguard,.recovery-message.has-safeguard{padding-left:12px}
+.has-safeguard .message-meta,.has-safeguard .record-top{flex-wrap:wrap;align-items:center}
+.has-safeguard .record-top>span:first-child{flex:1 1 45px}
+.has-safeguard span.safeguard-badge{display:inline-block;flex:none;background:#fff0ce;color:#864300;border:1px solid #edc57a;border-radius:5px;font:600 11px/16px system-ui;padding:0 5px;white-space:nowrap;opacity:1;margin:0}
+.recovery-message .safeguard-badge{margin-left:6px}
 .recovery-turn strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:12px;font-weight:500;line-height:1.7}
 .recovery-turn span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:11px;margin-top:3px;line-height:1.5;opacity:.85}
 @media(max-width:600px){.recovery-turn strong,.recovery-turn span{-webkit-line-clamp:1}.recovery-turn small{line-height:1.3}}

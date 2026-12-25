@@ -105,6 +105,19 @@ function recordTitle(row) {
   }
   return `${Object.keys(row.value).length} 个字段`;
 }
+const safeguardPattern = /saf[ae]guards?/i;
+function hasSafeguard(row) {
+  return safeguardPattern.test(row.raw) ||
+    (!row.error && row.raw.includes('\\u') && safeguardPattern.test(JSON.stringify(row.value)));
+}
+function markSafeguard(container, heading) {
+  container.classList.add('has-safeguard');
+  const badge = document.createElement('span');
+  badge.className = 'safeguard-badge';
+  badge.textContent = 'Safeguard';
+  badge.title = '记录中包含 safeguard 或 safaguard 关键词';
+  heading.append(badge);
+}
 function renderList() {
   renderTypeFilter();
   const matches = filteredRows(); const pages = Math.ceil(matches.length / state.pageSize);
@@ -127,7 +140,9 @@ function renderList() {
     const title = document.createElement('span'); title.textContent = recordTitle(row);
     title.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
     const number = document.createElement('span'); number.className = 'record-number'; number.textContent = `#${i + 1}`;
-    top.append(title, number);
+    top.append(title);
+    if (hasSafeguard(row)) markSafeguard(item, top);
+    top.append(number);
     const preview = document.createElement('div'); preview.className = 'record-preview'; preview.textContent = row.raw || '(空行)';
     item.append(top, preview); item.title = `第 ${i + 1} 行`;
     item.addEventListener('click', () => {
@@ -740,6 +755,7 @@ function renderRecoveryPlan() {
     const reply = document.createElement('span'); reply.textContent = turn.reply || '暂无文字回复';
     const meta = document.createElement('small'); meta.textContent = box.disabled ? '未完成，无法选择' :
       `${turn.messages} 条消息 · ${turn.toolCalls} 次工具 · ${(turn.bytes / 1024).toFixed(1)} KiB`;
+    if (turn.hasSafeguard) markSafeguard(row, details);
     details.append(prompt, reply, meta); row.append(box, details); fragment.append(row);
   }
   if (plan && !plan.turns.length) fragment.append('没有可显示的轮次');
@@ -757,6 +773,7 @@ function renderRecoveryPlan() {
     entry.className = 'recovery-message ' + item.role;
     const heading = document.createElement(item.role === 'tool' ? 'summary' : 'strong');
     heading.textContent = item.role === 'tool' ? item.name : item.role === 'user' ? '用户' : '助手';
+    if (safeguardPattern.test(item.text) || safeguardPattern.test(item.output)) markSafeguard(entry, heading);
     const body = document.createElement(item.role === 'tool' ? 'pre' : 'div');
     if (item.role === 'tool') body.textContent = item.text + (item.output ? '\n\n' + item.output : '');
     else { body.className = 'message-markdown'; body.innerHTML = window.ChatTranscript.markdown(item.text, window.marked); }
@@ -959,6 +976,7 @@ function renderConversation() {
   sources.push({ id: state.sync?.id || '', rows: state.rows, inherited: false });
   transcript.messages = sources.flatMap((source) => window.ChatTranscript.readMessages(source.rows).map((message) => ({
     ...message, key: (source.key || source.id) + '|' + message.key,
+    hasSafeguard: message.sourceRows.some(i => hasSafeguard(source.rows[i])),
     sourceThreadId: source.id, sourcePath: source.path, readOnly: source.readOnly === true,
     inherited: source.inherited,
   })));
@@ -975,6 +993,7 @@ function renderConversation() {
     const meta = document.createElement('div'); meta.className = 'message-meta';
     const role = document.createElement('span'); role.textContent = message.role === 'user' ? '你' : '助手';
     meta.append(role);
+    if (message.hasSafeguard) markSafeguard(article, meta);
     if (message.inherited) { const inherited = document.createElement('span'); inherited.className = 'message-phase'; inherited.textContent = message.readOnly ? '历史分段 · 只读' : '继承'; meta.append(inherited); }
     if (message.phase === 'commentary') { const phase = document.createElement('span'); phase.className = 'message-phase'; phase.textContent = '过程'; meta.append(phase); }
     if (message.timestamp && Number.isFinite(Date.parse(message.timestamp))) {

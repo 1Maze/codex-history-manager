@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
     await page.evaluate(async () => {
       window.originalRows = Array.from({ length: 165 }, (_, id) => ({
         id, type: id === 80 ? 'visible' : 'hidden', text: id === 1 ? 'SaFeGuArDs example' :
-          id === 81 ? 'cybersecurity example' : id === 164 ? 'CYBER example' : 'ordinary text',
+          id === 81 ? 'cybersecurity example' : id === 164 ? 'CYBER example' :
+          id === 80 ? 'SaFaGuArD' : id === 82 ? 'safeguard' : 'ordinary text',
       }));
       window.fileContent = originalRows.map(row => JSON.stringify(row) + '\r\n').join('');
       window.fileWrites = 0;
@@ -84,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
     });
     await page.selectOption('#type-filter', 'value:"visible"');
     await page.fill('#search', '"id":80');
+    assert.equal(await page.locator('.record-item .safeguard-badge').textContent(), 'Safeguard');
     const original = await page.evaluate(() => state.source);
     await page.click('#delete-keywords');
     assert.match(await page.textContent('#dialog-message'), /3 条/);
@@ -201,6 +203,15 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
         await openChat(data.groups[0].threads[0].id);
       });
       const before = await page.evaluate(() => state.source);
+      if (provider === 'codex') {
+        assert.equal(await page.locator('.conversation-message.assistant .safeguard-badge').count(), 1);
+        assert.equal(await page.locator('.conversation-message.user .safeguard-badge').count(), 0);
+        await page.click('#recovery-mode');
+        await page.waitForFunction(() => !state.busy && local.recoveryPlan);
+        assert.equal(await page.locator('.recovery-turn .safeguard-badge').count(), 1);
+        assert.equal(await page.locator('.recovery-message.assistant .safeguard-badge').count(), 1);
+        await page.click('#conversation-mode');
+      }
       const id = await page.evaluate(() => state.sync.id);
       if (provider === 'claude') {
         await page.getByRole('button', { name: '编辑第 2 条消息', exact: true }).click();

@@ -14,6 +14,9 @@ from store import (StoreError, HISTORY_TABLES, atomic_write, backup_database,
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
 
 
+SAFEGUARD = re.compile(r"saf[ae]guards?", re.I)
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -56,6 +59,8 @@ def recovery_turns(sources):
             turn = turns[turn_id]
             turn["records"] += 1
             turn["bytes"] += len(line.encode("utf-8"))
+            if SAFEGUARD.search(line) or ("\\u" in line and SAFEGUARD.search(encode(record))):
+                turn["hasSafeguard"] = True
             if record.get("type") == "compacted":
                 turn["checkpoints"] += 1
             else:
@@ -251,6 +256,7 @@ def recovery_plan(thread_id, version, keep, metadata, turns, original_bytes, ind
                        "bytes": turn["bytes"], "messages": len(turn["messages"]),
                        "toolCalls": turn["toolCalls"],
                        "selected": i in chosen,
+                       "hasSafeguard": turn.get("hasSafeguard", False),
                        "reply": next((m["text"][:120] for m in reversed(turn["messages"]) if m["role"] == "assistant"), ""),
                        "prompt": next((m["text"][:120] for m in turn["messages"] if m["role"] == "user"), "")}
                       for i, turn in enumerate(turns)],
@@ -288,7 +294,10 @@ def message_turns(events):
             continue
         turn["raw"].append((pos, record))
         turn["records"] += 1
-        turn["bytes"] += len(encode(record).encode()) + 1
+        line = encode(record)
+        turn["bytes"] += len(line.encode()) + 1
+        if SAFEGUARD.search(line):
+            turn["hasSafeguard"] = True
         if body.strip() and role in ("user", "assistant"):
             turn["messages"].append({"role": role, "text": body, "position": pos})
         for key, name, args in calls:
