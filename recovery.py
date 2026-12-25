@@ -157,6 +157,9 @@ def conversation_preview(selected):
     for turn in selected:
         items.extend({"role": message["role"], "text": message["text"][:6000],
                       "position": message["position"]} for message in turn["messages"])
+        if "tools" in turn:
+            items.extend(turn["tools"])
+            continue
         for position, record in turn["raw"]:
             if record["type"] != "response_item":
                 continue
@@ -219,6 +222,128 @@ def visible_copy_metadata(row, metadata, handoff):
         if field in row:
             row[field] = metadata.get(field)
     return row
+
+
+def recovery_plan(thread_id, version, keep, metadata, turns, original_bytes, indices=None):
+    complete = [i for i, turn in enumerate(turns) if turn["status"] == "completed" and turn["messages"]]
+    if indices is None:
+        indices = complete[-keep:]
+    elif (not isinstance(indices, list) or len(indices) > 20
+          or any(type(i) is not int for i in indices) or len(set(indices)) != len(indices)
+          or not set(indices).issubset(complete)):
+        raise StoreError("请选择最多 20 个不重复的完整轮次。")
+    chosen = set(indices)
+    selected = [turns[i] for i in sorted(chosen)]
+    title = metadata.get("name") or metadata["title"]
+    text = ["# 续聊信息", "", f"来源会话：{title}", "",
+            "目标：待确认", "约束：待确认", "已完成与关键文件：待确认",
+            "已验证 / 未验证：待确认", "下一步：待确认", "",
+            "# 所选完整轮次的文本摘录"]
+    for index, turn in enumerate(selected, 1):
+        text.extend(["", f"## 轮次 {index}"])
+        for message in turn["messages"]:
+            body = message["text"]
+            if len(body) > 3000:
+                body = body[:3000] + "\n[文本节选，完整内容见原会话]"
+            text.extend(["", "用户：" if message["role"] == "user" else "助手：", body])
+    result = {"threadId": thread_id, "version": version, "title": title, "keep": keep,
+            "turns": [{"id": turn["id"], "status": turn["status"], "records": turn["records"],
+                       "bytes": turn["bytes"], "messages": len(turn["messages"]),
+                       "toolCalls": turn["toolCalls"],
+                       "selected": i in chosen,
+                       "reply": next((m["text"][:120] for m in reversed(turn["messages"]) if m["role"] == "assistant"), ""),
+                       "prompt": next((m["text"][:120] for m in turn["messages"] if m["role"] == "user"), "")}
+                      for i, turn in enumerate(turns)],
+            "completeTurns": len(complete), "selectedTurns": len(selected),
+            "originalBytes": original_bytes,
+            "selectedRawBytes": sum(turn["bytes"] for turn in selected),
+            "selectedToolCalls": sum(turn["toolCalls"] for turn in selected),
+            "omittedCheckpoints": sum(turn["checkpoints"] for turn in selected),
+            "conversation": conversation_preview(selected),
+            "handoff": "\n".join(text), "textBytes": len("\n".join(text).encode("utf-8"))}
+    return result, selected
+
+
+def validate_copy(mode, handoff):
+    if mode not in ("conversation", "handoff"):
+        raise StoreError("恢复副本模式无效。")
+    if mode == "handoff":
+        if not isinstance(handoff, str) or not handoff.strip():
+            raise StoreError("续聊文本不能为空。")
+        if len(handoff.encode("utf-8")) > 64 * 1024:
+            raise StoreError("续聊文本超过 64 KiB，请精简后再创建。")
+
+
+def message_turns(events):
+    """Start on real user input. A tool result still needs a following assistant reply."""
+    turns = []
+    for pos, (record, role, body, calls, results, final) in enumerate(events):
+        if role == "user":
+            pending = {}
+            broken = False
+            turn = {"id": record.get("uuid") or str(pos), "status": "incomplete", "records": 0,
+                    "bytes": 0, "messages": [], "raw": [], "tools": [], "toolCalls": 0, "checkpoints": 0}
+            turns.append(turn)
+        if not turns:
+            continue
+        turn["raw"].append((pos, record))
+        turn["records"] += 1
+        turn["bytes"] += len(encode(record).encode()) + 1
+        if body.strip() and role in ("user", "assistant"):
+            turn["messages"].append({"role": role, "text": body, "position": pos})
+        for key, name, args in calls:
+            if not isinstance(key, str) or not key or key in pending:
+                broken = True
+                continue
+            tool = {"role": "tool", "position": pos, "name": name or "工具",
+                    "text": (args if isinstance(args, str) else encode(args))[:2000]}
+            turn["tools"].append(tool)
+            turn["toolCalls"] += 1
+            pending[key] = tool
+        for key, output in results:
+            tool = pending.pop(key, None)
+            if tool is None:
+                broken = True
+            else:
+                tool["output"] = (output if isinstance(output, str) else encode(output))[:2000]
+        if role == "assistant" or calls or results:
+            done = final and body.strip() and not pending and not broken
+            turn["status"] = "completed" if done else "incomplete"
+    return turns
+
+
+class ExcerptMixin:
+    """Claude and Antigravity copy native records selected from a verified snapshot."""
+
+    def preview(self, identifier, version, keep=1, *, indices=None):
+        with self.mutex:
+            return self._excerpt(identifier, version, keep, indices)[0]
+
+    def _excerpt(self, identifier, version, keep, indices):
+        if type(keep) is not int or not 1 <= keep <= 20:
+            raise StoreError("保留轮次必须为 1 到 20。")
+        snap = self.snapshots.get(version) if isinstance(version, str) else None
+        if not snap or snap["id"] != identifier:
+            raise StoreError("会话快照失效，请重新读取。", 409)
+        source, turns = self.excerpt_turns(identifier, snap)
+        plan, selected = recovery_plan(identifier, version, keep, snap["metadata"], turns, len(source.encode()), indices)
+        return plan, selected, source
+
+    def create_copy(self, identifier, version, keep, handoff=None, mode="conversation", *, indices=None):
+        validate_copy(mode, handoff)
+        with self.mutex:
+            _, selected, source = self._excerpt(identifier, version, keep, indices)
+            if not selected:
+                raise StoreError("没有可选的完整轮次。")
+            records = [record for turn in selected for _, record in turn["raw"]]
+            if mode == "handoff":
+                records = [self.handoff_record(selected[-1]["raw"][0][1], handoff)]
+            draft = "".join(encode(record) + "\n" for record in records)
+            prompt = handoff if mode == "handoff" else next(
+                (m["text"] for turn in selected for m in turn["messages"] if m["role"] == "user"), "")
+            label = " ".join(prompt.split())[:80] or "会话"
+            title = label + (" · 对话截选" if mode == "conversation" else " · 恢复副本")
+            return self.create_edited_copy(identifier, version, draft, source, excerpt_mode=mode, excerpt_title=title)
 
 
 class RecoveryService:
@@ -371,7 +496,7 @@ class RecoveryService:
         result["restoredFrom"] = backup_id
         return result
 
-    def preview(self, thread_id, version, keep=1, _include_records=False):
+    def preview(self, thread_id, version, keep=1, _include_records=False, *, indices=None):
         if type(keep) is not int or not 1 <= keep <= 20:
             raise StoreError("保留轮次必须为 1 到 20。")
         store = self.store
@@ -385,50 +510,18 @@ class RecoveryService:
                        for parent in reversed(store.lineage(thread_id, path=path))]
             sources.append({"id": thread_id, "source": path.read_text("utf-8")})
             turns = recovery_turns(sources)
-            complete = [turn for turn in turns if turn["status"] == "completed" and turn["messages"]]
-            selected = complete[-keep:]
-            title = metadata.get("name") or metadata["title"]
-            text = ["# 续聊信息", "", f"来源会话：{title}", "",
-                    "目标：待确认", "约束：待确认", "已完成与关键文件：待确认",
-                    "已验证 / 未验证：待确认", "下一步：待确认", "",
-                    "# 所选完整轮次的文本摘录"]
-            for index, turn in enumerate(selected, 1):
-                text.extend(["", f"## 轮次 {index}"])
-                for message in turn["messages"]:
-                    body = message["text"]
-                    if len(body) > 3000:
-                        body = body[:3000] + "\n[文本节选，完整内容见原会话]"
-                    text.extend(["", "用户：" if message["role"] == "user" else "助手：", body])
-            result = {"threadId": thread_id, "version": version, "title": title, "keep": keep,
-                    "turns": [{"id": turn["id"], "status": turn["status"], "records": turn["records"],
-                               "bytes": turn["bytes"], "messages": len(turn["messages"]),
-                               "toolCalls": turn["toolCalls"],
-                               "selected": turn in selected,
-                               "prompt": next((m["text"][:120] for m in turn["messages"] if m["role"] == "user"), "")}
-                              for turn in turns],
-                    "completeTurns": len(complete), "selectedTurns": len(selected),
-                    "originalBytes": sum(len(source["source"].encode("utf-8")) for source in sources),
-                    "selectedRawBytes": sum(turn["bytes"] for turn in selected),
-                    "selectedToolCalls": sum(turn["toolCalls"] for turn in selected),
-                    "omittedCheckpoints": sum(turn["checkpoints"] for turn in selected),
-                    "conversation": conversation_preview(selected),
-                    "handoff": "\n".join(text), "textBytes": len("\n".join(text).encode("utf-8"))}
+            result, selected = recovery_plan(thread_id, version, keep, metadata, turns,
+                                             sum(len(s["source"].encode()) for s in sources), indices)
             if _include_records:
                 result["_selected"] = selected
                 result["_sessionMeta"] = json.loads(jsonl_lines(path.read_text("utf-8"))[0])["payload"]
             return result
 
-    def create_copy(self, thread_id, version, keep, handoff=None, mode="conversation"):
-        if mode not in ("conversation", "handoff"):
-            raise StoreError("恢复副本模式无效。")
-        if mode == "handoff":
-            if not isinstance(handoff, str) or not handoff.strip():
-                raise StoreError("续聊文本不能为空。")
-            if len(handoff.encode("utf-8")) > 64 * 1024:
-                raise StoreError("续聊文本超过 64 KiB，请精简后再创建。")
+    def create_copy(self, thread_id, version, keep, handoff=None, mode="conversation", *, indices=None):
+        validate_copy(mode, handoff)
         store = self.store
         with store.mutex:
-            plan = self.preview(thread_id, version, keep, _include_records=True)
+            plan = self.preview(thread_id, version, keep, _include_records=True, indices=indices)
             if not plan["selectedTurns"]:
                 raise StoreError("没有可选的完整轮次，请先导出并手工整理续聊信息。")
             baseline = store.snapshots[version]
@@ -485,7 +578,7 @@ class RecoveryService:
                         store.check_baseline(thread_id, baseline, live_metadata, live_path, live_path.read_bytes())
                     row = visible_copy_metadata(row, metadata, handoff)
                     result = self.install_copy(home, row, records, {
-                        "sourceThreadId": thread_id, "mode": mode, "keep": keep,
+                        "sourceThreadId": thread_id, "mode": mode, "keep": plan["selectedTurns"],
                         "selectedTurnIds": [t["id"] for t in plan["_selected"]],
                     }, check_source)
                     return {**result, "backupId": backup["backupId"], "backupPath": backup["backupPath"],

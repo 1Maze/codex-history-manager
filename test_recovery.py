@@ -258,6 +258,13 @@ class RecoveryTests(unittest.TestCase):
             opened = store.open(THREAD)
             preview = service.preview(THREAD, opened["version"], 3)
             self.assertEqual(preview["selectedTurns"], 3)
+            for invalid in ([1, 1], [-1], [3], [False], "1", list(range(21))):
+                with self.assertRaises(StoreError):
+                    service.preview(THREAD, opened["version"], indices=invalid)
+            picked = service.preview(THREAD, opened["version"], indices=[2, 0])
+            self.assertEqual([t["selected"] for t in picked["turns"]], [True, False, True])
+            self.assertNotIn("segment 1 question", picked["handoff"])
+            self.assertLess(picked["handoff"].index("fixture question"), picked["handoff"].index("segment 2 question"))
             backup = service.backup(THREAD)
             manifest = json.loads((Path(backup["backupPath"]) / "journal.json").read_text())
             self.assertEqual(len(manifest["ancestors"]), 2)

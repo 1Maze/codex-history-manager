@@ -72,6 +72,34 @@ class ClaudeStoreTests(unittest.TestCase):
     def draft(self):
         return json.loads(json.dumps(self.records))
 
+    def test_excerpt_keeps_complete_tool_turn_and_repairs_parent(self):
+        import uuid
+        first = dict(self.records[1], uuid=str(uuid.uuid4()), message={"role": "user", "content": "earlier"})
+        reply = dict(self.records[4], uuid=str(uuid.uuid4()), parentUuid=first["uuid"])
+        self.records[1]["parentUuid"] = reply["uuid"]
+        last = dict(first, uuid=str(uuid.uuid4()), parentUuid=FINAL)
+        self.path.write_bytes(serialize([first, reply, *self.records, last]))
+        before = self.path.read_bytes()
+        version = self.store.open(self.identifier)["version"]
+        plan = self.store.preview(self.identifier, version, 1)
+        self.assertEqual([turn["selected"] for turn in plan["turns"]], [False, True, False])
+        self.assertEqual(plan["selectedToolCalls"], 1)
+        self.assertEqual(plan["conversation"][2]["output"], "file contents")
+        self.assertNotIn("keep-signature", json.dumps(plan))
+        copy = self.store.create_copy(self.identifier, version, 1)
+        rows = [json.loads(line) for line in Path(copy["path"]).read_text().splitlines()]
+        self.assertIsNone(rows[0]["parentUuid"])
+        self.assertIn("keep-signature", json.dumps(rows))
+        self.assertNotIn("earlier", json.dumps(rows))
+        handoff = self.store.create_copy(self.identifier, version, 1, "just text", mode="handoff")
+        self.assertEqual(self.store.open(handoff["threadId"])["info"]["counts"]["messages"], 1)
+        self.assertNotIn("tool-one", Path(handoff["path"]).read_text())
+        self.assertEqual(len(self.store.backups(self.identifier)["rows"]), 2)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.path.write_bytes(before + b'{}\n')
+        with self.assertRaises(StoreError):
+            self.store.create_copy(self.identifier, version, 1)
+
     def test_discovery_and_open_are_read_only(self):
         before = self.path.read_bytes()
         sidebar = self.store.sidebar()

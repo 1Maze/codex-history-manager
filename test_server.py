@@ -151,8 +151,22 @@ class ServerSecurityTests(unittest.TestCase):
         self.server.antigravity.save.assert_called_once_with("conv-1", "v1", "draft", True)
         self.store.save.assert_not_called()
         self.assertEqual(self.request("/api/table?provider=antigravity&id=conv-1", headers)[0], 400)
+        self.server.antigravity.preview.return_value = {"selectedTurns": 1}
         self.assertEqual(self.request("/api/recovery/preview", headers, "POST", json.dumps({
-            "provider": "antigravity", "id": "conv-1"}))[0], 400)
+            "provider": "antigravity", "id": "conv-1", "version": "v1"}))[0], 200)
+        self.server.antigravity.preview.assert_called_once_with("conv-1", "v1", 1, indices=None)
+
+    def test_session_actions_require_origin_token_and_explicit_confirmation(self):
+        headers = {"Origin": self.server.origin, "X-Chat-Sync-Token": self.server.token,
+                   "Content-Type": "application/json"}
+        for action in ("archive", "unarchive", "delete"):
+            route = "/api/session/" + action
+            for extra in ({"Origin": "https://attacker.invalid"}, {"X-Chat-Sync-Token": ""}):
+                self.assertEqual(self.request(route, {**headers, **extra}, "POST", "{}")[0], 403)
+        for confirmation in (None, "删除会话 ", "删除", True):
+            body = json.dumps({"id": "thread", "version": "v1", "confirmation": confirmation})
+            self.assertEqual(self.request("/api/session/delete", headers, "POST", body)[0], 400)
+        self.store.writer_lock.assert_not_called()
 
     def test_backup_deletion_guards_and_provider_isolation(self):
         self.server.recovery = Mock()

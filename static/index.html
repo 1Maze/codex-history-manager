@@ -60,7 +60,7 @@
     <div id="backup-list" class="backup-list"></div>
   </section>
   <section id="recovery-workspace" class="maintenance-workspace" hidden>
-    <div class="maintenance-toolbar"><h2>对话截选</h2><label>副本类型 <select id="recovery-copy-mode" aria-label="副本类型"><option value="conversation">原始对话截选</option><option value="handoff">单条续聊文本</option></select></label><label>保留最近完整轮次 <input id="recovery-keep" type="number" min="1" max="20" value="1" aria-label="保留最近完整轮次"></label><button id="preview-recovery" class="button"><i data-lucide="refresh-cw"></i>生成预览</button></div>
+    <div class="maintenance-toolbar"><h2>对话截选</h2><label>副本类型 <select id="recovery-copy-mode" aria-label="副本类型"><option value="conversation">原始对话截选</option><option value="handoff">单条续聊文本</option></select></label><label>最近 <input id="recovery-keep" type="number" min="1" max="20" value="1" aria-label="最近完整轮次"> 轮</label><button id="preview-recovery" class="button">选中最近几轮</button><button id="clear-recovery" class="button">清空选择</button></div>
     <div class="maintenance-notice">创建前自动备份，原会话保持不变。保留工具输出可能仍超过模型上下文限制；尚未验证模型续聊。</div>
     <div id="recovery-stats" class="recovery-stats"></div>
     <div class="recovery-body"><div id="recovery-turn-list" class="recovery-turn-list"></div><div class="handoff-panel"><label id="recovery-preview-label" for="recovery-handoff">所选对话</label><div id="recovery-conversation" class="recovery-conversation"></div><textarea id="recovery-handoff" aria-label="续聊文本" spellcheck="false" hidden></textarea><div class="handoff-actions"><span id="handoff-bytes">0 B</span><button id="export-handoff" class="button" disabled><i data-lucide="download"></i>导出文本</button><button id="create-recovery-copy" class="button primary" disabled><i data-lucide="file-plus"></i>生成独立副本</button></div></div></div>
@@ -126,6 +126,23 @@
   <footer><span id="status"><span class="status-dot"></span>就绪</span><div><span id="summary">0 条记录</span><span class="footer-separator">|</span><span id="save-status">未打开文件</span></div></footer>
   <input id="file-input" type="file" accept=".jsonl,.ndjson,.json,.txt" hidden>
   <div id="toast" role="status" hidden></div>
+  <div id="session-context-menu" class="project-context-menu" role="menu" aria-label="会话菜单" hidden>
+    <button role="menuitem" data-action="archive"><i data-lucide="archive"></i>归档会话</button>
+    <button role="menuitem" data-action="unarchive"><i data-lucide="archive-restore"></i>取消归档</button>
+    <button role="menuitem" data-action="delete"><i data-lucide="trash-2"></i>删除会话</button>
+  </div>
+  <dialog id="delete-session-dialog" aria-labelledby="delete-session-title">
+    <h2 id="delete-session-title">删除会话？</h2>
+    <strong id="delete-session-name"></strong>
+    <code id="delete-session-id"></code>
+    <p>将从本机删除这条会话及相关索引。删除前会自动备份，删除后无法在工作台直接撤销。</p>
+    <label for="delete-session-input">请输入或粘贴「删除会话」</label>
+    <input id="delete-session-input" type="text" autocomplete="off" spellcheck="false" autofocus>
+    <div class="dialog-actions">
+      <button id="delete-session-cancel" class="button" type="button">取消</button>
+      <button id="delete-session-confirm" class="button" type="button" disabled>确认删除</button>
+    </div>
+  </dialog>
   <div id="project-context-menu" class="project-context-menu" role="menu" aria-label="项目菜单" hidden>
     <button id="project-menu-expand" role="menuitem"><i data-lucide="chevron-down"></i>展开</button>
     <button id="project-menu-collapse" role="menuitem"><i data-lucide="chevron-right"></i>折叠</button>

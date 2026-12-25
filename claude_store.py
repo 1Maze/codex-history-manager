@@ -13,6 +13,8 @@ import uuid
 
 from store import StoreError, atomic_write, encode, fingerprint, jsonl_lines, try_lock_file, unlock_file
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
+from session_actions import archive_marker
+from recovery import ExcerptMixin, message_turns
 
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
@@ -202,7 +204,23 @@ def prepare(source, original, session_id, signed_source=None):
     return output, before, changes
 
 
-class ClaudeStore:
+def claude_events(records):
+    for record in records:
+        role = record["type"]
+        if role not in ("user", "assistant") or record.get("isSidechain") or record.get("isMeta"):
+            continue
+        content = message_content(record)
+        blocks = content if isinstance(content, list) else []
+        calls = [(b.get("id"), b.get("name"), b.get("input", {})) for b in blocks if b["type"] == "tool_use"]
+        results = [(b["tool_use_id"], b.get("content", "")) for b in blocks if b["type"] == "tool_result"]
+        if role == "user" and (results or not human(record)):
+            role = "tool" if results else "context"
+        final = (role == "assistant" and not record.get("isApiErrorMessage")
+                 and record["message"].get("stop_reason") in (None, "end_turn", "stop_sequence"))
+        yield record, role, text(record), calls, results, final
+
+
+class ClaudeStore(ExcerptMixin):
     def __init__(self, home=None, check_processes=True):
         self.home = Path(home or os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser().resolve()
         self.projects = self.home / "projects"
@@ -272,7 +290,8 @@ class ClaudeStore:
                 continue
             identifier = path.parent.name + "/" + path.stem
             path, session_id = self.session(identifier)
-            key = "claude:" + path.parent.name
+            archived = archive_marker(self, identifier).is_file()
+            key = "archived" if archived else "claude:" + path.parent.name
             if project_key and key != project_key:
                 continue
             stamp = (path.stat().st_mtime_ns, path.stat().st_size)
@@ -285,7 +304,7 @@ class ClaudeStore:
                 self.catalog_cache[path] = (stamp, info)
             else:
                 info = cached[1]
-            name = Path(info["cwd"]).name or info["cwd"]
+            name = "归档" if archived else Path(info["cwd"]).name or info["cwd"]
             if query.casefold() not in " ".join((info["name"], identifier, info["cwd"], name)).casefold():
                 continue
             group = groups.setdefault(key, {"key": key, "name": name, "threads": []})
@@ -601,7 +620,23 @@ class ClaudeStore:
         return self.save(identifier, version, data.decode("utf-8"), _restore_history=history,
                          _signed_source=parse(data.decode("utf-8"), session_id))
 
-    def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True):
+    def excerpt_turns(self, identifier, snap):
+        path, session_id = self.session(identifier)
+        raw = self.read(path)
+        if path != snap["path"] or raw is None or fingerprint(raw) != snap["hashes"][str(path)]:
+            raise StoreError("Claude 会话已变化，请重新读取。", 409)
+        source = raw.decode("utf-8")
+        return source, message_turns(claude_events(parse(source, session_id)))
+
+    @staticmethod
+    def handoff_record(prompt, handoff):
+        return {"type": "user", "uuid": str(uuid.uuid4()), "parentUuid": None,
+                "sessionId": prompt.get("sessionId"), "cwd": prompt.get("cwd", ""),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "message": {"role": "user", "content": handoff}}
+
+    def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True, *,
+                           excerpt_mode=None, excerpt_title=None):
         with self.mutex, self.writer():
             snap = self.baseline(identifier, version)
             if not isinstance(baseline_source, str) or fingerprint(baseline_source.encode()) != snap["hashes"][str(snap["path"])]:
@@ -614,14 +649,21 @@ class ClaudeStore:
                 for key in ("sessionId", "session_id"):
                     if key in record and (key == "sessionId" or record[key] == session_id):
                         record[key] = new_id
-            title = snap["metadata"]["name"] + " · 编辑副本"
+            title = excerpt_title or snap["metadata"]["name"] + " · 编辑副本"
             records.append({"type": "custom-title", "sessionId": new_id, "customTitle": title})
             destination = self.owned(snap["path"].parent / (new_id + ".jsonl"))
             data = serialize(records)
             if len(data) > MAX_BYTES or destination.exists():
                 raise StoreError("Claude 副本过大或目标文件已存在。")
-            directory, manifest = self.backup_data(identifier, {snap["path"]: baseline_source.encode()}, "copy")
-            atomic_write(directory / "draft.jsonl", source.encode())
+            if excerpt_mode:
+                originals = {p: self.read(p) for p in self.files(snap["path"])}
+                if originals[snap["path"]] != baseline_source.encode():
+                    raise StoreError("Claude 会话已变化，请重新读取。", 409)
+                directory, _ = self.backup_data(identifier, originals, "recovery")
+                self.check(originals)
+            else:
+                directory, _ = self.backup_data(identifier, {snap["path"]: baseline_source.encode()}, "copy")
+                atomic_write(directory / "draft.jsonl", source.encode())
             atomic_write(destination, data)
             new_identifier = destination.parent.name + "/" + new_id
             return {"threadId": new_identifier, "title": title, "path": str(destination),

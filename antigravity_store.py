@@ -14,6 +14,8 @@ from urllib.parse import unquote, urlparse
 import uuid
 
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
+from session_actions import archive_marker
+from recovery import ExcerptMixin, message_turns
 from store import (
     ClosingConnection,
     StoreError,
@@ -732,7 +734,17 @@ def serialize_records(records):
 # AntigravityStore
 # ---------------------------------------------------------------------------
 
-class AntigravityStore:
+def antigravity_events(records):
+    for rec in records:
+        role = rec["type"]
+        calls = [(call["id"], call["name"], call["arguments"]) for call in rec.get("toolCalls", [])]
+        results = [(rec["callId"], rec["output"])] if role == "tool" else []
+        if role == "agent_message":
+            role = "assistant"
+        yield rec, role, rec.get("text", ""), calls, results, role == "assistant" and rec["status"] == 3
+
+
+class AntigravityStore(ExcerptMixin):
     def __init__(self, home=None, check_locks=True):
         self.home = Path(
             home or os.environ.get("ANTIGRAVITY_HOME", "~/.gemini/antigravity")
@@ -926,10 +938,11 @@ class AntigravityStore:
                     meta = {"id": identifier, "cwd": "", "name": identifier, "title": identifier}
                 self.catalog_cache[identifier] = (stamp, meta)
 
-            key = project_key_for(meta.get("cwd", ""))
+            archived = archive_marker(self, identifier).is_file()
+            key = "archived" if archived else project_key_for(meta.get("cwd", ""))
             if project_key and key != project_key:
                 continue
-            name = folder_name(meta.get("cwd", ""))
+            name = "归档" if archived else folder_name(meta.get("cwd", ""))
             if query.casefold() not in " ".join((meta["name"], identifier, meta.get("cwd", ""), name)).casefold():
                 continue
 
@@ -1534,7 +1547,18 @@ class AntigravityStore:
             result = self.open(identifier)
             return {**result, "backup": str(pre_dir)}
 
-    def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True):
+    def excerpt_turns(self, identifier, snap):
+        path = self.conversation_path(identifier)
+        if path != snap["path"] or self._db_fingerprint(self._read_db_state(path)) != snap["dbHash"]:
+            raise StoreError("Antigravity 会话已变化，请重新读取。", 409)
+        return serialize_records(snap["records"]), message_turns(antigravity_events(snap["records"]))
+
+    @staticmethod
+    def handoff_record(prompt, handoff):
+        return {**prompt, "text": handoff, "attachments": 0}
+
+    def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True, *,
+                           excerpt_mode=None, excerpt_title=None):
         with self.mutex, self.writer():
             snap = self.snapshots.get(version)
             if not snap or snap["id"] != identifier:
@@ -1550,40 +1574,54 @@ class AntigravityStore:
                 raise StoreError("Antigravity 副本目标文件已存在。")
 
             edited_records = parse_antigravity_jsonl(source)
+            kind = "recovery" if excerpt_mode else "copy"
+            directory, manifest = self._backup_db(identifier, path, snap["metadata"], baseline_source, kind)
+            if not excerpt_mode:
+                atomic_write(directory / "draft.jsonl", source.encode("utf-8"))
             with tempfile.TemporaryDirectory(prefix="ag-copy-") as temp_dir:
                 staged = Path(temp_dir) / "copy.db"
-                backup_database(path, staged)
+                backup_database(directory / manifest["dbFile"], staged)
                 db_state = self._read_db_state(staged)
                 if self._db_fingerprint(db_state) != snap["dbHash"]:
+                    manifest["status"] = "snapshot_failed"
+                    atomic_write(directory / "journal.json", encode(manifest).encode())
                     raise StoreError("原会话在读取后已变化，请重新读取后再保存副本。", 409)
                 new_steps, new_gen, new_exec, linked = self._prepare_steps(
                     db_state, snap["records"], edited_records, mirror=bool(mirror),
                     cascade_id=new_cascade_id, trajectory_id=new_trajectory_id,
                 )
+                if excerpt_mode == "handoff":
+                    # Replace the entire input block so mentions and attachments cannot follow the text.
+                    step = new_steps[0]
+                    payload = pb_decode(step["step_payload"])
+                    plain = edited_records[0]["text"].encode()
+                    block = pb_encode([(2, 2, plain), (3, 2, pb_encode([(1, 2, plain)]))])
+                    step["step_payload"] = pb_encode(pb_set(payload, 19, 2, block))
+                    new_gen, new_exec = [], []
                 self._write_conversation_db(
                     staged, new_steps, new_gen, new_exec,
                     new_cascade_id=new_cascade_id, new_trajectory_id=new_trajectory_id,
                 )
+                copied_state = self._read_db_state(staged)
+                if excerpt_mode and self._db_fingerprint(self._read_db_state(path)) != snap["dbHash"]:
+                    raise StoreError("Antigravity 会话已变化，请重新读取。", 409)
                 backup_database(staged, destination)
-                copied_state = self._read_db_state(destination)
 
-            title = snap["metadata"]["name"] + " · 编辑副本"
-            self.annotations_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write(
-                self.annotations_dir / (new_cascade_id + ".pbtxt"),
-                format_pbtxt_title(title).encode("utf-8"),
-            )
+            title = excerpt_title or snap["metadata"]["name"] + " · 编辑副本"
+            annotation = self.annotations_dir / (new_cascade_id + ".pbtxt")
             try:
+                self.annotations_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write(annotation, format_pbtxt_title(title).encode("utf-8"))
                 self._sync_summary_db(
                     new_cascade_id, copied_state, title=title,
                     cwd=snap["metadata"].get("cwd", ""), create_if_missing=True,
                     source_id=identifier, trajectory_id=new_trajectory_id,
                 )
-            except sqlite3.Error:
-                pass
-
-            directory, _ = self._backup_db(identifier, path, snap["metadata"], baseline_source, "copy")
-            atomic_write(directory / "draft.jsonl", source.encode("utf-8"))
+            except Exception as error:
+                if excerpt_mode or not isinstance(error, sqlite3.Error):
+                    destination.unlink(missing_ok=True)
+                    annotation.unlink(missing_ok=True)
+                    raise
             self.catalog_cache.pop(new_cascade_id, None)
             return {
                 "threadId": new_cascade_id,

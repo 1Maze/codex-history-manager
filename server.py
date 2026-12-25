@@ -13,6 +13,7 @@ from store import ChatStore, StoreError, encode
 from recovery import RecoveryService
 from claude_store import ClaudeStore
 from antigravity_store import AntigravityStore
+from session_actions import change_session, mark_missing_sessions
 
 
 STATIC = Path(__file__).parent / "static"
@@ -135,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
                                                        offset, min(limit, 5))
                 elif parsed.path == "/api/open":
                     result = store.open(thread_id)
+                elif parsed.path == "/api/session/preview":
+                    opened = store.open(thread_id)
+                    result = {"version": opened["version"], "metadata": opened["info"]["metadata"]}
                 elif parsed.path == "/api/info":
                     result = store.inspect(thread_id)
                 elif parsed.path == "/api/table":
@@ -146,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
                                                      offset, limit)
                 elif parsed.path == "/api/backups":
                     result = maintenance.backups(thread_id or None)
+                    mark_missing_sessions(store, provider, result["rows"])
                 else:
                     raise StoreError("接口不存在。", 404)
                 return self.respond(200, result)
@@ -165,7 +170,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Origin") != self.server.origin:
                 raise StoreError("写入请求必须来自本机同源页面。", 403)
             route = urlparse(self.path).path
-            if route not in ("/api/save", "/api/copy", "/api/backup", "/api/backups/delete", "/api/restore", "/api/recovery/preview", "/api/recovery/create"):
+            if route not in ("/api/save", "/api/copy", "/api/backup", "/api/backups/delete", "/api/restore",
+                             "/api/recovery/preview", "/api/recovery/create", "/api/session/archive",
+                             "/api/session/unarchive", "/api/session/delete"):
                 raise StoreError("接口不存在。", 404)
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 raise StoreError("需要 application/json 请求。", 415)
@@ -177,11 +184,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise StoreError("请求必须为 JSON 对象。")
             provider = body.get("provider", "codex")
             store, maintenance = self.server.provider(provider)
-            if provider == "claude" and route.startswith("/api/recovery/"):
-                raise StoreError("Claude Code 当前提供编辑、删除、备份和恢复，不提供 Codex 对话截选。")
-            if provider == "antigravity" and route.startswith("/api/recovery/"):
-                raise StoreError("Antigravity 当前提供编辑、删除、备份和恢复，不提供 Codex 对话截选。")
-            if route == "/api/save":
+            if route.startswith("/api/session/"):
+                result = change_session(store, maintenance, provider, route.rsplit("/", 1)[1],
+                                        body.get("id"), body.get("version"), body.get("confirmation"))
+            elif route == "/api/save":
                 result = store.save(body.get("id"), body.get("version"),
                                                body.get("source"), body.get("mirror", True))
             elif route == "/api/copy":
@@ -194,10 +200,12 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/restore":
                 result = maintenance.restore(body.get("id"), body.get("version"), body.get("backupId"))
             elif route == "/api/recovery/preview":
-                result = maintenance.preview(body.get("id"), body.get("version"), body.get("keep", 1))
+                result = maintenance.preview(body.get("id"), body.get("version"), body.get("keep", 1),
+                                             indices=body.get("indices"))
             else:
                 result = maintenance.create_copy(body.get("id"), body.get("version"), body.get("keep", 1),
-                                                         body.get("handoff"), mode=body.get("mode", "conversation"))
+                                                 body.get("handoff"), mode=body.get("mode", "conversation"),
+                                                 indices=body.get("indices"))
             self.respond(200, result)
         except (StoreError, ValueError, sqlite3.Error, OSError) as error:
             self.respond(error.status if isinstance(error, StoreError) else 400,

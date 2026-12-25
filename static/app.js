@@ -191,11 +191,11 @@ function renderStatus() {
   $('preview-recovery').disabled = !state.sync || state.busy || dirty();
   $('open-backups').disabled = state.busy;
   $('refresh-backups').disabled = $('backup-current-only').disabled = state.busy;
-  $('recovery-mode').disabled = state.busy || local.provider !== 'codex';
-  $('recovery-mode').hidden = local.provider !== 'codex';
+  $('recovery-mode').disabled = state.busy || !state.sync;
   $('provider-select').disabled = state.busy;
-  $('create-recovery-copy').disabled = state.busy || !local.recoveryPlan?.selectedTurns ||
-    Number($('recovery-keep').value) !== local.recoveryPlan?.keep;
+  $('create-recovery-copy').disabled = state.busy || !local.recoveryPlan?.selectedTurns || dirty();
+  $('clear-recovery').disabled = state.busy || !local.recoveryPlan?.selectedTurns;
+  $('recovery-turn-list').inert = state.busy;
   $('export-handoff').disabled = state.busy || !local.recoveryPlan;
   $('recovery-handoff').readOnly = state.busy || $('recovery-copy-mode').value !== 'handoff';
   $('recovery-copy-mode').disabled = state.busy;
@@ -227,7 +227,7 @@ function renderStatus() {
   $('project-context-menu').querySelectorAll('button').forEach((button) => { button.disabled = state.busy; });
   $('show-ignored-projects').disabled = state.busy;
   $('restore-all-projects').disabled = state.busy || !local.ignoredProjects.size;
-  document.querySelectorAll('.project-menu-trigger, .ignored-project-row button').forEach((button) => { button.disabled = state.busy; });
+  document.querySelectorAll('.project-menu-trigger, .session-menu-trigger, .ignored-project-row button').forEach((button) => { button.disabled = state.busy; });
   document.querySelectorAll('.project-more, .project-less').forEach((button) => { button.disabled = state.busy || button.dataset.loading === 'true'; });
   $('mirror-messages').disabled = !state.sync || state.busy || local.provider === 'claude';
   document.querySelectorAll('.project-grip').forEach((grip) => {
@@ -594,7 +594,7 @@ function renderSyncInfo() {
 }
 function switchMode(mode) {
   if (mode === 'sqlite' && (!state.sync || local.provider !== 'codex')) return;
-  if (mode === 'recovery' && local.provider !== 'codex') return;
+  if (mode === 'recovery' && !state.sync) return;
   if (mode === 'ignored' && local.mode !== 'ignored') local.lastDataMode = local.mode;
   local.mode = mode;
   closeProjectMenu();
@@ -653,12 +653,17 @@ async function loadBackups() {
       const meta = document.createElement('span');
       const date = backup.createdAt && Number.isFinite(Date.parse(backup.createdAt)) ?
         new Date(backup.createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : backup.backupId;
-      meta.textContent = `${date} · ${(backup.fileBytes / 1024).toFixed(1)} KiB · ${backup.kind} · ${backup.status}`;
+      const kind = backup.kind === 'delete' ? '删除前备份' : backup.kind;
+      meta.textContent = `${date} · ${(backup.fileBytes / 1024).toFixed(1)} KiB · ${kind} · ${backup.status}`;
       details.append(title, meta);
       const location = messageButton('copy', '复制备份路径', async () => {
         try { await navigator.clipboard.writeText(backup.backupPath); toast('备份路径已复制。'); } catch { toast('无法访问剪贴板。'); }
       });
       const restore = messageButton('rotate-ccw', `恢复备份 ${backup.backupId}`, () => restoreBackup(backup));
+      if (backup.sessionMissing) {
+        restore.title = '找不到原会话，无法原地恢复';
+        meta.textContent += ' · 原会话不可用';
+      }
       restore.dataset.backupId = backup.backupId; restore.dataset.unavailable = String(!backup.restorable);
       restore.disabled = state.busy || !backup.restorable;
       const remove = messageButton('trash-2', backup.deletable ? `删除备份 ${title.textContent}` :
@@ -717,12 +722,27 @@ function renderRecoveryPlan() {
   $('recovery-stats').textContent = plan ?
     `完整轮次 ${plan.completeTurns} · 保留 ${plan.selectedTurns} · 工具 ${plan.selectedToolCalls} 次 · 所选原始数据 ${(plan.selectedRawBytes / 1024).toFixed(1)} KiB` : '';
   const fragment = document.createDocumentFragment();
-  for (const turn of plan?.turns || []) {
-    const row = document.createElement('div'); row.className = 'recovery-turn' + (turn.selected ? ' selected' : '');
-    const prompt = document.createElement('strong'); prompt.textContent = turn.prompt || '无用户文本';
-    const meta = document.createElement('span'); meta.textContent = `${turn.status === 'completed' ? '完整' : '未完成'} · ${turn.records} 条记录 · ${turn.messages} 条消息 · ${turn.toolCalls} 次工具 · ${(turn.bytes / 1024).toFixed(1)} KiB`;
-    row.append(prompt, meta); fragment.append(row);
+  for (const [i, turn] of (plan?.turns || []).entries()) {
+    const row = document.createElement('label'); row.className = 'recovery-turn' + (turn.selected ? ' selected' : '');
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.checked = turn.selected; box.disabled = turn.status !== 'completed' || !turn.messages;
+    box.setAttribute('aria-label', `第 ${i + 1} 轮 ${turn.prompt}`);
+    box.onchange = () => {
+      const indices = selectedIndices();
+      box.checked = turn.selected;
+      if (turn.selected) indices.splice(indices.indexOf(i), 1);
+      else indices.push(i);
+      if (indices.length > 20) return toast('最多选择 20 轮。');
+      previewRecovery(indices, i);
+    };
+    const details = document.createElement('div');
+    const prompt = document.createElement('strong'); prompt.textContent = `${i + 1}. ${turn.prompt || '无用户文本'}`;
+    const reply = document.createElement('span'); reply.textContent = turn.reply || '暂无文字回复';
+    const meta = document.createElement('small'); meta.textContent = box.disabled ? '未完成，无法选择' :
+      `${turn.messages} 条消息 · ${turn.toolCalls} 次工具 · ${(turn.bytes / 1024).toFixed(1)} KiB`;
+    details.append(prompt, reply, meta); row.append(box, details); fragment.append(row);
   }
+  if (plan && !plan.turns.length) fragment.append('没有可显示的轮次');
   $('recovery-turn-list').replaceChildren(fragment);
   $('recovery-handoff').value = local.recoveryDraft ?? plan?.handoff ?? '';
   const conversation = $('recovery-copy-mode').value === 'conversation';
@@ -746,26 +766,35 @@ function renderRecoveryPlan() {
   $('create-recovery-copy').disabled = state.busy || !plan?.selectedTurns;
   $('export-handoff').disabled = state.busy || !plan;
 }
-async function previewRecovery() {
+function selectedIndices() {
+  return local.recoveryPlan.turns.flatMap((turn, i) => turn.selected ? [i] : []);
+}
+async function previewRecovery(indices, focusIndex) {
   if (!state.sync || state.busy) return;
   if (dirty()) { toast('请先保存当前会话编辑，再生成恢复预览。'); return; }
   if (local.recoveryPlan && local.recoveryDraft !== null && local.recoveryDraft !== local.recoveryPlan.handoff &&
       !await confirmAction('重新生成续聊文本？', '将替换当前编辑的续聊文本。', '重新生成')) return;
   state.busy = true; renderStatus();
   try {
-    const result = await api('/api/recovery/preview', { id: state.sync.id, version: state.sync.version, keep: Number($('recovery-keep').value) });
+    if (!local.recoveryPlan) $('recovery-stats').textContent = '正在加载对话轮次…';
+    const result = await api('/api/recovery/preview', { id: state.sync.id, version: state.sync.version,
+      keep: indices ? Math.max(1, indices.length) : Number($('recovery-keep').value), indices });
     local.recoveryPlan = result; local.recoveryDraft = result.handoff; renderRecoveryPlan();
-    if (!result.selectedTurns) toast('没有可选的完整轮次，可以导出模板手工整理。');
-  } catch (error) { toast(`恢复预览失败：${error.message}`); }
+    if (!result.completeTurns) toast('没有可选的完整轮次，可以导出模板手工整理。');
+    if (!indices) $('recovery-turn-list').querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  } catch (error) {
+    if (!local.recoveryPlan) $('recovery-stats').textContent = error.message;
+    toast(`恢复预览失败：${error.message}`);
+  }
   finally { state.busy = false; renderStatus(); }
+  if (focusIndex !== undefined) $('recovery-turn-list').querySelectorAll('input')[focusIndex]?.focus({ preventScroll: true });
 }
 async function createRecoveryCopy() {
   if (!local.recoveryPlan || state.busy || !state.sync) return;
   if (dirty()) { toast('请先保存当前会话编辑。'); return; }
-  if (Number($('recovery-keep').value) !== local.recoveryPlan.keep) { toast('轮次选择已变更，请重新生成预览。'); return; }
   const mode = $('recovery-copy-mode').value;
   const description = mode === 'conversation' ?
-    `保留 ${local.recoveryPlan.selectedTurns} 个完整轮次、${local.recoveryPlan.selectedToolCalls} 次工具调用及返回值，保持用户和助手角色。移除旧的压缩检查点，不继承更早历史。` :
+    `保留 ${local.recoveryPlan.selectedTurns} 个完整轮次、${local.recoveryPlan.selectedToolCalls} 次工具调用及返回值，保持用户和助手角色。` :
     '创建仅含当前续聊文本的一条用户消息，工具和推理记录不会复制。';
   if (!await confirmAction('备份并创建独立副本？',
     description + ' 原会话不会裁剪，创建前自动备份。未验证模型续聊。', '备份并创建')) return;
@@ -773,7 +802,7 @@ async function createRecoveryCopy() {
   let created = null;
   try {
     created = await api('/api/recovery/create', { id: state.sync.id, version: local.recoveryPlan.version,
-      keep: Number($('recovery-keep').value), handoff: $('recovery-handoff').value, mode });
+      keep: local.recoveryPlan.selectedTurns, indices: selectedIndices(), handoff: $('recovery-handoff').value, mode });
     state.sync.backup = created.backupPath;
     toast('独立副本已创建，原会话已备份且未裁剪。');
   } catch (error) { toast(`创建恢复副本失败：${error.message}`); }
@@ -784,7 +813,7 @@ function exportHandoff() {
   const text = $('recovery-handoff').value;
   if (!text) return;
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
-  const link = document.createElement('a'); link.href = url; link.download = 'codex-handoff.md'; link.click();
+  const link = document.createElement('a'); link.href = url; link.download = `${local.provider}-handoff.md`; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 function currentTranscriptMessage(message) {
@@ -1038,7 +1067,8 @@ async function refreshChats() {
       local.groupsInitialized = true;
     }
     renderChatTree();
-  } catch (error) { toast(`读取聊天失败：${error.message}`); }
+    return true;
+  } catch (error) { toast(`读取聊天失败：${error.message}`); return false; }
 }
 function setAllProjectsExpanded(expanded) {
   if (state.busy) return;
@@ -1104,20 +1134,33 @@ function setProjectExpanded(group, expanded) {
 }
 function closeProjectMenu(focus = false) {
   $('project-context-menu').hidden = true;
+  $('session-context-menu').hidden = true;
   if (focus && local.menuAnchor?.isConnected) local.menuAnchor.focus({ preventScroll: true });
-  local.menuProject = null;
+  local.menuProject = local.menuSession = null;
 }
-function openProjectMenu(event, group, anchor) {
+function showContextMenu(event, menu, anchor) {
   event.preventDefault(); event.stopPropagation();
-  if (state.busy) return;
-  endProjectDrag();
-  local.menuProject = { key: group.key, name: group.name }; local.menuAnchor = anchor;
-  const menu = $('project-context-menu'); menu.hidden = false;
+  endProjectDrag(); closeProjectMenu();
+  local.menuAnchor = anchor;
+  menu.hidden = false;
   const rect = anchor.getBoundingClientRect(), size = menu.getBoundingClientRect();
   const x = event.clientX || rect.left + 12, y = event.clientY || rect.bottom;
   menu.style.left = Math.max(8, Math.min(x, innerWidth - size.width - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(y, innerHeight - size.height - 8)) + 'px';
-  menu.querySelector('button').focus({ preventScroll: true });
+  menu.querySelector('button:not([hidden])').focus({ preventScroll: true });
+}
+function openProjectMenu(event, group, anchor) {
+  if (state.busy) return;
+  showContextMenu(event, $('project-context-menu'), anchor);
+  local.menuProject = { key: group.key, name: group.name };
+}
+function openSessionMenu(event, row, group, anchor) {
+  if (state.busy) return;
+  const menu = $('session-context-menu'), archived = group.key === 'archived';
+  menu.querySelector('[data-action=archive]').hidden = archived;
+  menu.querySelector('[data-action=unarchive]').hidden = !archived;
+  showContextMenu(event, menu, anchor);
+  local.menuSession = row;
 }
 function ignoreProject(project) {
   if (state.busy) return;
@@ -1283,7 +1326,16 @@ function renderChatTree() {
       const button = document.createElement('button');
       button.className = 'chat-item' + (row.id === state.sync?.id ? ' selected' : '');
       button.dataset.threadId = row.id; button.textContent = row.title; button.title = row.title;
-      button.onclick = () => openChat(row.id); children.append(button);
+      button.onclick = () => openChat(row.id);
+      const entry = document.createElement('div'); entry.className = 'session-row';
+      const menu = messageButton('ellipsis', `会话菜单：${row.title}`,
+        event => openSessionMenu(event, row, group, menu), 'session-menu-trigger');
+      menu.setAttribute('aria-haspopup', 'menu'); menu.disabled = state.busy;
+      entry.oncontextmenu = event => openSessionMenu(event, row, group, button);
+      entry.onkeydown = event => {
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openSessionMenu(event, row, group, button);
+      };
+      entry.append(button, menu); children.append(entry);
     }
     if (expanded && (group.total ?? group.threads.length) > shown) {
       const loading = local.loadingProjects.has(group.key);
@@ -1318,6 +1370,70 @@ function renderChatTree() {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && local.projectDrag) { event.preventDefault(); endProjectDrag(); }
 });
+function confirmSessionDeletion(title, id) {
+  $('toast').hidden = true;
+  const dialog = $('delete-session-dialog'), input = $('delete-session-input');
+  const confirm = $('delete-session-confirm');
+  $('delete-session-name').textContent = title;
+  $('delete-session-id').textContent = id;
+  input.value = ''; confirm.disabled = true; dialog.returnValue = '';
+  input.ondrop = event => event.preventDefault();
+  input.oninput = () => { confirm.disabled = input.value !== '删除会话'; };
+  $('delete-session-cancel').onclick = () => dialog.close();
+  confirm.onclick = () => {
+    if (!confirm.disabled && input.value === '删除会话') dialog.close(input.value);
+  };
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      input.value = ''; confirm.disabled = true;
+      resolve(dialog.returnValue);
+    }, { once: true });
+    dialog.showModal();
+    $('status').lastChild.textContent = '等待确认';
+  });
+}
+$('session-context-menu').onclick = async event => {
+  const action = event.target.closest('button')?.dataset.action;
+  const row = local.menuSession;
+  if (!row || !action || state.busy) return;
+  closeProjectMenu(true);
+  const current = state.sync?.id === row.id;
+  if (current && dirty()) { toast('这条会话有未保存的修改，请先保存或撤销。'); return; }
+  const deleting = action === 'delete';
+  const label = deleting ? '删除会话' : action === 'archive' ? '归档会话' : '取消归档';
+  state.busy = true; renderStatus();
+  let result;
+  try {
+    const query = new URLSearchParams({ id: row.id });
+    const { version, metadata } = current ? { version: state.sync.version, metadata: state.sync.info.metadata } :
+      await api('/api/session/preview?' + query);
+    const body = { id: row.id, version };
+    if (deleting) {
+      body.confirmation = await confirmSessionDeletion(metadata.name || metadata.title || row.title, row.id);
+      if (body.confirmation !== '删除会话') return;
+      $('status').lastChild.textContent = '正在删除会话…';
+    }
+    result = await api('/api/session/' + action, body);
+    if (current && deleting) clearCurrentSession();
+    if (action === 'archive') {
+      local.expanded.add('archived'); local.searchCollapsed.delete('archived');
+    }
+    const refreshed = await refreshChats();
+    if (current && !deleting && local.provider === 'codex') {
+      const data = await api('/api/open?' + query);
+      await readFile(new File([data.source], data.name), null,
+        { ...state.sync, version: data.version, info: data.info, inherited: data.inherited || [] });
+    }
+    if (local.mode === 'backups') await loadBackups();
+    if (result.journalPending) toast(`已删除会话，备份日志未完成，请检查 ${result.backupPath}`);
+    else if (!refreshed) toast(`${label}成功，请刷新会话列表。`);
+    else if (deleting) toast('会话已删除，删除前的快照已保留在备份管理中。');
+    else toast(result.archived ? '会话已移至“归档”。' : '会话已移回原项目。');
+  } catch (error) {
+    if (result && current) clearCurrentSession();
+    toast(result ? `${label}成功，重新读取失败：${error.message}` : `${label}失败：${error.message}`);
+  } finally { state.busy = false; renderStatus(); }
+};
 async function openChat(id) {
   if (state.busy || !await allowReplace()) return;
   state.busy = true; renderStatus(); local.tableRequest++;
@@ -1452,8 +1568,13 @@ $('manual-backup').onclick = $('backup-current').onclick = backupCurrentSession;
 $('open-backups').onclick = () => { if (!state.busy) switchMode('backups'); };
 $('refresh-backups').onclick = loadBackups;
 $('backup-current-only').onchange = loadBackups;
-$('recovery-mode').onclick = () => { if (finishDraft()) switchMode('recovery'); };
-$('preview-recovery').onclick = previewRecovery;
+$('recovery-mode').onclick = () => {
+  if (!finishDraft()) return;
+  switchMode('recovery');
+  if (!local.recoveryPlan) { $('recovery-keep').value = '1'; previewRecovery(); }
+};
+$('preview-recovery').onclick = () => previewRecovery();
+$('clear-recovery').onclick = () => previewRecovery([]);
 $('create-recovery-copy').onclick = createRecoveryCopy;
 $('export-handoff').onclick = exportHandoff;
 $('recovery-handoff').oninput = () => {
@@ -1505,8 +1626,8 @@ $('restore-all-projects').onclick = () => {
   if (state.busy) return;
   local.ignoredProjects.clear(); persistIgnoredProjects(); renderIgnoredProjects(); renderChatTree();
 };
-$('project-context-menu').onkeydown = (event) => {
-  const buttons = [...$('project-context-menu').querySelectorAll('button:not(:disabled)')];
+$('session-context-menu').onkeydown = $('project-context-menu').onkeydown = (event) => {
+  const buttons = [...event.currentTarget.querySelectorAll('button:not([hidden]):not(:disabled)')];
   if (event.key === 'Escape') { event.preventDefault(); closeProjectMenu(true); return; }
   if (event.key === 'Tab') { closeProjectMenu(); return; }
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !buttons.length) return;
@@ -1517,9 +1638,9 @@ $('project-context-menu').onkeydown = (event) => {
   buttons[next].focus();
 };
 document.addEventListener('pointerdown', (event) => {
-  if (!event.target.closest('#project-context-menu')) closeProjectMenu();
+  if (!event.target.closest('.project-context-menu')) closeProjectMenu();
 });
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('project-context-menu').hidden) closeProjectMenu(true); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && (local.menuProject || local.menuSession)) closeProjectMenu(true); });
 window.addEventListener('resize', () => closeProjectMenu());
 document.addEventListener('scroll', () => closeProjectMenu(), true);
 $('expand-all-projects').onclick = () => setAllProjectsExpanded(true);
@@ -1543,6 +1664,20 @@ $('locate-event').onclick = () => {
 function providerStorageKey(name) {
   return local.provider === 'codex' ? name : `${name}:${local.provider}`;
 }
+function clearCurrentSession() {
+  clearTimeout(inputTimer);
+  Object.assign(state, { opened: false, name: '', handle: null, source: '', baseline: '', selected: -1,
+    rows: [], view: 'record', page: 0, draft: null, undo: [], redo: [], sync: null, typeFilter: '', version: null });
+  state.checked.clear();
+  transcript.source = null; transcript.inheritedRef = null; transcript.edit = null;
+  transcript.expanded.clear(); transcript.active = '';
+  local.tableRequest++; local.backupRequest++;
+  local.recoveryPlan = null; local.recoveryDraft = null;
+  local.tableOffset = 0; local.row = null;
+  $('search').value = ''; $('prompt-search').value = '';
+  $('db-row-detail').textContent = '未选择数据行';
+  switchMode('conversation'); render();
+}
 async function changeProvider(provider, initial = false) {
   const previous = local.provider;
   if (state.busy || (!initial && provider === previous)) {
@@ -1561,20 +1696,12 @@ async function changeProvider(provider, initial = false) {
   $('provider-select').value = provider;
   $('provider-title').textContent = provider === 'claude' ? 'Claude' : provider === 'antigravity' ? 'Antigravity' : 'Codex';
   try { localStorage.setItem('chat-sync-provider', provider); } catch {}
-  Object.assign(state, { opened: false, name: '', handle: null, source: '', baseline: '', selected: -1,
-    rows: [], view: 'record', page: 0, draft: null, undo: [], redo: [], sync: null, typeFilter: '', busy: true });
-  state.checked.clear();
-  transcript.source = null; transcript.inheritedRef = null; transcript.edit = null;
-  transcript.expanded.clear(); transcript.active = '';
-  local.chatRequest++; local.tableRequest++; local.backupRequest++;
+  state.busy = true; local.chatRequest++;
   local.groups = []; local.groupsInitialized = false; local.projectOrder = [];
   local.ignoredProjects.clear(); local.expanded.clear(); local.searchCollapsed.clear();
   local.projectLimits.clear(); local.loadingProjects.clear(); local.searchScope = null;
-  local.sidebarQuery = ''; local.recoveryPlan = null; local.recoveryDraft = null;
-  local.tableOffset = 0; local.row = null;
-  $('chat-search').value = ''; $('search').value = ''; $('prompt-search').value = '';
-  $('db-row-detail').textContent = '未选择数据行';
-  switchMode('conversation'); render(); renderChatTree();
+  local.sidebarQuery = ''; $('chat-search').value = '';
+  clearCurrentSession(); renderChatTree();
   try { await refreshChats(); }
   finally { state.busy = false; render(); renderChatTree(); }
 }

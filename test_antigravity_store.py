@@ -270,6 +270,39 @@ class AntigravityStoreTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_excerpt_conversation_and_plain_handoff(self):
+        opened = self.store.open(CONV_ID)
+        version = opened["version"]
+        plan = self.store.preview(CONV_ID, version, 1)
+        self.assertEqual(plan["selectedTurns"], 1)
+        self.assertEqual(plan["selectedToolCalls"], 1)
+        self.assertEqual(plan["conversation"][1]["output"], "original tool output")
+        self.assertNotIn("Planning tool call", json.dumps(plan))
+        copy = self.store.create_copy(CONV_ID, version, 1)
+        steps = self.store._read_db_state(Path(copy["path"]))["steps"]
+        self.assertEqual(len(steps), 4)
+        self.assertIn(self.tc_sig, steps[1]["step_payload"])
+        self.assertIn(self.sig_bytes, steps[3]["step_payload"])
+        self.assertIn(self.attach_bytes, steps[0]["step_payload"])
+        handoff = self.store.create_copy(CONV_ID, version, 1, "just text", mode="handoff")
+        user = json.loads(self.store.open(handoff["threadId"])["source"])
+        self.assertEqual((user["idx"], user["type"], user["text"], user["attachments"]), (0, "user", "just text", 0))
+        self.assertEqual(self.store.open(CONV_ID)["source"], opened["source"])
+        self.assertEqual(len(self.store.backups(CONV_ID)["rows"]), 2)
+
+    def test_excerpt_skips_unfinished_and_reindexes_steps(self):
+        self.db_path.unlink()
+        _create_conv_db(self.db_path, [_user_step(0, "first"), _assistant_step(1, "answer"),
+            _user_step(2, "second"), _assistant_step(3, "done"), _user_step(4, "unfinished"),
+            _assistant_step(5, "running", tool_calls=[("x", "read", "{}", None)])],
+            gen_groups=[], exec_ends=[])
+        version = self.store.open(CONV_ID)["version"]
+        plan = self.store.preview(CONV_ID, version)
+        self.assertEqual([t["selected"] for t in plan["turns"]], [False, True, False])
+        copy = self.store.create_copy(CONV_ID, version, 1)
+        rows = [json.loads(line) for line in self.store.open(copy["threadId"])["source"].splitlines()]
+        self.assertEqual([(r["idx"], r["text"]) for r in rows], [(0, "second"), (1, "done")])
+
     def test_protobuf_roundtrip(self):
         raw = pb_encode([
             (1, 0, 15),
