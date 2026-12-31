@@ -7,7 +7,7 @@ from unittest.mock import patch
 from antigravity_store import AntigravityStore
 from claude_store import ClaudeStore
 from recovery import RecoveryService
-from session_actions import change_session
+from session_actions import change_session, copy_options, archive_marker
 from store import ChatStore, StoreError, atomic_write, connect, encode
 from test_antigravity_store import (CONV_ID, CHILD_ID, _create_conv_db,
                                     _create_summaries_db, _user_step)
@@ -50,6 +50,23 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(meta["archived_at"])
         self.assertTrue(live.is_relative_to(self.home / "sessions"))
         self.assertEqual(live.read_bytes(), original)
+
+    def test_copy_options_clean_legacy_names_and_guard_old_session(self):
+        path, _ = claude_fixture(self.home)
+        store = ClaudeStore(self.home, check_processes=False)
+        identifier = "project-a/" + SESSION
+        title = "任务 · 编辑副本 · 恢复副本 · 对话截选"
+        with path.open("a") as f:
+            f.write(encode({"type": "custom-title", "sessionId": SESSION, "customTitle": title}) + "\n")
+        version = store.open(identifier)["version"]
+        self.assertEqual(copy_options(store, "claude", identifier, version)["title"], "任务 · V5")
+        with self.assertRaises(StoreError):
+            copy_options(store, "claude", "other", version)
+        with path.open("a") as f:
+            f.write(encode({"type": "last-prompt", "sessionId": SESSION, "lastPrompt": "new"}) + "\n")
+        with self.assertRaisesRegex(StoreError, "有新内容"):
+            change_session(store, store, "claude", "archive", identifier, version, after_copy=True)
+        self.assertFalse(archive_marker(store, identifier).exists())
 
     def test_deletion_requires_exact_phrase_correct_version_and_idle_writer(self):
         path, _ = fixture(self.home)

@@ -19,7 +19,7 @@
     <button id="toggle-chats" class="icon-button" title="显示或隐藏聊天列表" aria-label="显示或隐藏聊天列表"><i data-lucide="panel-left"></i></button>
     <button id="open" class="button" title="打开普通 JSONL 文件（不关联 SQLite）"><i data-lucide="folder-open"></i><span>打开文件</span></button>
     <button id="save" class="button primary" disabled><i data-lucide="save"></i><span>保存原文件</span></button>
-    <button id="save-copy" class="button" title="基于当前会话（含未保存编辑）创建独立新会话，不修改原会话" disabled><i data-lucide="file-plus"></i><span>另存为新会话</span></button>
+    <button id="save-copy" class="button" title="将当前草稿另存为新会话，可选自动编号和归档上一版" disabled><i data-lucide="file-plus"></i><span>另存为新会话</span></button>
     <button id="save-as" class="icon-button" title="另存为" aria-label="另存为" disabled><i data-lucide="download"></i></button>
     <button id="manual-backup" class="icon-button" title="备份当前会话的磁盘数据" aria-label="备份当前会话" disabled><i data-lucide="archive"></i></button>
     <button id="open-backups" class="icon-button" title="备份管理" aria-label="备份管理"><i data-lucide="history"></i></button>
@@ -28,6 +28,10 @@
     <div class="filename"><i data-lucide="file-json"></i><span id="filename">未打开文件</span><button id="copy-resume" class="icon-button" title="复制继续会话命令" aria-label="复制继续会话命令" hidden><i data-lucide="terminal"></i></button><span id="dirty" hidden>未保存</span></div>
     <button id="open-parent" class="icon-button" title="打开继承历史的父聊天" aria-label="打开继承历史的父聊天" hidden><i data-lucide="git-fork"></i></button>
     <button id="copy-backup" class="icon-button" title="复制最近一次备份路径" aria-label="复制最近一次备份路径" hidden><i data-lucide="folder-clock"></i></button>
+    <div id="safeguard-nav" hidden>
+      <button id="safeguard-next" title="定位下一条 Safeguard 或 safety classifier 记录，末尾回到第一条"><i data-lucide="shield-alert"></i><span>Safeguard</span><b id="safeguard-count"></b></button>
+      <label title="选择要跳转的 Safeguard 记录"><i data-lucide="chevron-down"></i><select id="safeguard-list" aria-label="跳转到指定 Safeguard 记录"></select></label>
+    </div>
     <span id="file-meta">UTF-8 · JSON Lines</span>
   </div>
   <div class="sync-bar" id="sync-bar">
@@ -127,7 +131,7 @@
   <input id="file-input" type="file" accept=".jsonl,.ndjson,.json,.txt" hidden>
   <div id="toast" role="status" hidden></div>
   <div id="session-context-menu" class="project-context-menu" role="menu" aria-label="会话菜单" hidden>
-    <button role="menuitem" data-action="archive"><i data-lucide="archive"></i>归档会话</button>
+    <button role="menuitem" data-action="archive"><i data-lucide="archive"></i><span>归档会话</span></button>
     <button role="menuitem" data-action="unarchive"><i data-lucide="archive-restore"></i>取消归档</button>
     <button role="menuitem" data-action="delete"><i data-lucide="trash-2"></i>删除会话</button>
   </div>
@@ -150,7 +154,41 @@
     <button id="project-menu-search" role="menuitem"><i data-lucide="search"></i>项目内搜索</button>
   </div>
   <div id="prompt-hover" class="prompt-hover" role="dialog" aria-label="发言预览" hidden><div id="prompt-hover-meta"></div><p id="prompt-hover-text"></p><blockquote id="prompt-hover-reply" hidden></blockquote><div class="prompt-hover-actions"><button id="prompt-hover-jump" class="icon-button" title="跳转到这条发言" aria-label="跳转到这条发言"><i data-lucide="arrow-down"></i></button><button id="prompt-hover-source" class="icon-button" title="定位这条发言的原始数据" aria-label="定位这条发言的原始数据"><i data-lucide="file-code-2"></i></button></div></div>
-  <dialog id="confirm-dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-message"></p><div class="dialog-actions"><button class="button" value="cancel">取消</button><button id="dialog-confirm" class="button primary" value="confirm">继续</button></div></form></dialog>
+  <dialog id="agent-edit" aria-labelledby="agent-edit-title">
+    <h2 id="agent-edit-title"></h2>
+    <p>暂存后可继续编辑其他消息。关闭窗口后，在主会话点击「同步保存」或「另存为新会话」一起写入。</p>
+    <textarea id="agent-edit-text" aria-label="子代理消息文本" spellcheck="false"></textarea>
+    <p id="agent-edit-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="agent-edit-cancel" class="button">取消</button>
+      <button id="agent-edit-save" class="button primary">暂存修改</button>
+    </div>
+  </dialog>
+  <dialog id="agent-dialog" aria-labelledby="agent-title">
+    <form method="dialog" class="history-source-heading">
+      <h2 id="agent-title"></h2>
+      <button class="icon-button" aria-label="关闭子代理记录"><i data-lucide="x"></i></button>
+    </form>
+    <div id="agent-file"></div>
+    <div class="agent-toolbar">
+      <button class="button" id="agent-chat" aria-pressed="true">对话与工具</button>
+      <button class="button" id="agent-json" aria-pressed="false">原始 JSONL</button>
+      <button class="button danger" id="agent-delete-selected" disabled>删除所选 (0)</button>
+      <button class="button" id="agent-clear-selection" hidden>取消选择</button>
+      <button class="button" id="agent-discard" hidden>撤销此子代理暂存</button>
+      <button class="button" id="agent-next" hidden></button>
+      <select id="agent-hits" aria-label="选择子代理 Safeguard 记录" hidden></select>
+    </div>
+    <div id="agent-content" tabindex="0"></div>
+  </dialog>
+  <dialog id="confirm-dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-message"></p>
+    <div id="copy-options" hidden>
+      <label for="copy-title">新会话标题</label>
+      <input id="copy-title" type="text" maxlength="150" autocomplete="off">
+      <label><input type="checkbox" id="copy-version">自动生成版本号（取消后可改标题）</label>
+      <label><input type="checkbox" id="copy-archive"><span id="copy-archive-label">打开新会话后归档上一版</span></label>
+    </div>
+    <div class="dialog-actions"><button class="button" value="cancel">取消</button><button id="dialog-confirm" class="button primary" value="confirm">继续</button></div></form></dialog>
   <dialog id="history-source-dialog"><form method="dialog" class="history-source-heading"><h2 id="history-source-title"></h2><button class="icon-button" title="关闭历史数据" aria-label="关闭历史数据"><i data-lucide="x"></i></button></form><pre id="history-source-data"></pre></dialog>
 </body>
 </html>

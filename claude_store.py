@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import uuid
@@ -19,6 +20,7 @@ from recovery import ExcerptMixin, message_turns
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 MAX_BYTES = 180 * 1024 * 1024
+AGENT_FILE = re.compile(r"agent-[A-Za-z0-9_-]+\.jsonl")
 REQUEST_CACHE = {"api-request", "api-request-shape", "api-request-blob"}
 
 
@@ -204,6 +206,202 @@ def prepare(source, original, session_id, signed_source=None):
     return output, before, changes
 
 
+def edit_agent_text(original, session_id, agent, line, block, value):
+    return edit_agent_blocks(original, session_id, agent, [{"line": line, "block": block, "value": value}])[0]
+
+
+def agent_deletion_plan(lines, session_id, agent, deleted, after=None):
+    """Keep external fork parents, reconnect local descendants and prune orphan results."""
+    if not isinstance(deleted, list) or any(type(n) is not int or not 1 <= n <= len(lines) for n in deleted):
+        raise StoreError("子代理删除行号无效。")
+    if not deleted and after is None:
+        return {}
+    records = {i: json.loads(raw) for i, raw in enumerate(lines, 1) if raw.strip()}
+    if any(not isinstance(row, dict) for row in records.values()):
+        raise StoreError("子代理记录格式无效。")
+    dropped = set(deleted)
+    if after is not None:
+        if (type(after) is not int or after not in records or after in dropped
+                or records[after].get("type") not in ("user", "assistant", "system", "progress")
+                or not any(n > after for n in records)):
+            raise StoreError("请选择有后续记录的子代理消息。")
+        dropped.update(n for n in records if n > after)
+    calls = set()
+    for n in dropped:
+        row = records.get(n, {})
+        if ((after is None or n <= after) and row.get("type") not in ("user", "assistant", "system", "progress")
+                or row.get("sessionId", session_id) != session_id or row.get("agentId", agent[6:]) != agent[6:]):
+            raise StoreError("只能删除当前子代理的消息、系统或进度记录。")
+        blocks = message_content(row)
+        if isinstance(blocks, list):
+            calls.update(b["id"] for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"))
+    plan = {}
+    for n, row in records.items():
+        blocks = message_content(row)
+        if n in dropped or not calls or not isinstance(blocks, list):
+            continue
+        skip = [i for i, b in enumerate(blocks) if isinstance(b, dict) and b.get("type") == "tool_result"
+                and b.get("tool_use_id") in calls]
+        if skip:
+            if len(skip) == len(blocks):
+                dropped.add(n)
+            else:
+                plan[n] = {"skip": skip}
+    parents = {records[n]["uuid"]: records[n].get("parentUuid") for n in dropped if records[n].get("uuid")}
+    remaining = False
+    for n, row in records.items():
+        if (n in dropped or row.get("type") in REQUEST_CACHE | {"last-prompt"}
+                or any(row.get(k) in parents for k in ("messageId", "commandUuid"))):
+            plan[n] = None
+            continue
+        remaining |= row.get("type") in ("user", "assistant") and not row.get("isMeta")
+        for key in ("parentUuid", "leafUuid", "logicalParentUuid"):
+            value = row.get(key)
+            seen = set()
+            while value in parents:
+                if value in seen:
+                    raise StoreError("子代理消息链存在循环。")
+                seen.add(value)
+                value = parents[value]
+            if seen:
+                plan.setdefault(n, {})[key] = value
+    if not remaining:
+        raise StoreError("请至少保留一条子代理对话消息。")
+    return plan
+
+
+def edit_agent_blocks(original, session_id, agent, edits, deleted=None, after=None):
+    # Forks can refer to messages outside this file. Keep their graph intact.
+    lines = original.split(b"\n")
+    pending = {}
+    plan = agent_deletion_plan(lines, session_id, agent, [] if deleted is None else deleted, after)
+    if not isinstance(edits, list) or not (edits or plan):
+        raise StoreError("子代理草稿为空。")
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise StoreError("子代理草稿格式无效。")
+        line, block, value = (edit.get(k) for k in ("line", "block", "value"))
+        if (type(line) is not int or not 1 <= line <= len(lines) or type(block) is not int
+                or block < 0 or not isinstance(value, str) or not value.strip()
+                or block in pending.get(line, {})):
+            raise StoreError("请选择有效的子代理消息并填写非空文本。")
+        pending.setdefault(line, {})[block] = value
+    output, changes = [], []
+    first_user = last_reply = None
+    for number, raw in enumerate(lines, 1):
+        if not raw.strip() and number not in pending:
+            output.append(raw)
+            continue
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise StoreError("子代理记录格式无效。")
+        if not record.get("isMeta") and text(record).strip():
+            if record.get("type") == "user" and first_user is None:
+                first_user = number
+            if record.get("type") == "assistant":
+                last_reply = number
+        patch = plan.get(number, {})
+        if patch is None:
+            continue
+        changed = number in pending or bool(patch)
+        if patch:
+            skip = patch.pop("skip", [])
+            if skip:
+                record["message"]["content"] = [b for i, b in enumerate(message_content(record)) if i not in skip]
+                record.pop("toolUseResult", None)
+            record.update(patch)
+        for block, value in pending.get(number, {}).items():
+            if (record.get("type") not in ("user", "assistant") or record.get("isMeta")
+                    or record.get("sessionId", session_id) != session_id
+                    or record.get("agentId", agent[6:]) != agent[6:]):
+                raise StoreError("只能编辑当前子代理的用户或助手文本。")
+            content = message_content(record)
+            if isinstance(content, str) and block == 0:
+                previous = content
+                record["message"]["content"] = value
+            elif (isinstance(content, list) and block < len(content) and isinstance(content[block], dict)
+                  and content[block].get("type") == "text" and isinstance(content[block].get("text"), str)):
+                previous = content[block]["text"]
+                content[block]["text"] = value
+            else:
+                raise StoreError("工具、签名和非文本内容不允许改写。")
+            changes.append((number, previous, value))
+        if record.get("type") in REQUEST_CACHE:
+            continue
+        if record.get("type") in ("user", "assistant"):
+            for key in ("requestRef", "apiBlockIndex"):
+                if key in record:
+                    del record[key]
+                    changed = True
+        if changed:
+            raw = encode(record).encode() + (b"\r" if raw.endswith(b"\r") else b"")
+        output.append(raw)
+    data = b"\n".join(output)
+    if len(data) > MAX_BYTES:
+        raise StoreError("子代理文件超过 180 MiB。")
+    return data, [(n == first_user, old, new) for n, old, new in changes if n in (first_user, last_reply)]
+
+
+def mirror_agent_result(records, agent_id, call_id, changes):
+    """Update exact copies only. Async summaries may be independently authored."""
+    linked = 0
+    for prompt, old, new in changes:
+        if not old or old == new:
+            continue
+        found = False
+        for row in records:
+            result = row.get("toolUseResult")
+            direct = isinstance(result, dict) and result.get("agentId") == agent_id
+            origin = row.get("origin")
+            notification = isinstance(origin, dict) and origin.get("senderTaskId") == agent_id
+            content = message_content(row)
+            for part in content if isinstance(content, list) else []:
+                if not isinstance(part, dict):
+                    continue
+                if (prompt and call_id and part.get("type") == "tool_use" and part.get("id") == call_id
+                        and isinstance(part.get("input"), dict) and part["input"].get("prompt") == old):
+                    part["input"]["prompt"] = new
+                    found = True
+                if (not prompt and part.get("type") == "tool_result"
+                        and (part.get("tool_use_id") == call_id if call_id else direct)):
+                    found |= replace_exact_text(part, "content", old, new)
+            if direct:
+                found |= replace_exact_text(result, "prompt" if prompt else "content", old, new)
+            if notification and not prompt:
+                if isinstance(row.get("message"), dict):
+                    found |= replace_exact_text(row["message"], "content", old, new)
+                for key in ("body", "handbackReportText"):
+                    found |= replace_exact_text(origin, key, old, new)
+        linked += int(found)
+    return linked
+
+
+def replace_exact_text(obj, key, old, new):
+    value = obj.get(key)
+    if value == old:
+        obj[key] = new
+        return True
+    found = False
+    if isinstance(value, list):
+        for part in value:
+            if isinstance(part, dict) and part.get("type") == "text" and part.get("text") == old:
+                part["text"] = new
+                found = True
+    return found
+
+
+def rebind_session(record, old, new):
+    if not isinstance(record, dict):
+        raise StoreError("会话记录格式无效。")
+    for key in ("sessionId", "session_id", "parentSessionId", "parent_session_id"):
+        if record.get(key) == old:
+            record[key] = new
+    result = record.get("toolUseResult")
+    if isinstance(result, dict) and old in str(result.get("outputFile", "")):
+        result.pop("outputFile", None)
+        result["canReadOutputFile"] = False
+
+
 def claude_events(records):
     for record in records:
         role = record["type"]
@@ -254,6 +452,153 @@ class ClaudeStore(ExcerptMixin):
             raise StoreError("Claude 会话不存在。", 404)
         return path, parts[1]
 
+    def agent_files(self, parent):
+        directory = parent.with_suffix("") / "subagents"
+        if not directory.is_dir() or directory.resolve() != directory:
+            return []
+        return [p for p in directory.glob("agent-*.jsonl")
+                if AGENT_FILE.fullmatch(p.name) and not p.is_symlink() and p.is_file()]
+
+    def agent_snapshot(self, identifier, agent):
+        parent, _ = self.session(identifier)
+        path = next((p for p in self.agent_files(parent) if p.stem == agent), None)
+        if not path or self.owned(path) != path:
+            raise StoreError("找不到该会话的子代理记录。", 404)
+        data = self.read(path)
+        if data is None:
+            raise StoreError("子代理记录已移除。", 404)
+        return path, data
+
+    def preview_agent_delete(self, identifier, agent, version, deleted, after=None):
+        path, raw = self.agent_snapshot(identifier, agent)
+        if fingerprint(raw) != version:
+            raise StoreError("子代理记录已变化，请重新读取。", 409)
+        return {"plan": agent_deletion_plan(raw.split(b"\n"), path.parent.parent.name, agent, deleted, after)}
+
+    def agent_inventory(self, parent):
+        directory = parent.with_suffix("") / "subagents"
+        if directory.is_symlink() or directory.parent.is_symlink():
+            raise StoreError("子代理目录不能是符号链接。")
+        inventory = {}
+        for path in directory.glob("agent-*"):
+            if not re.fullmatch(r"agent-[A-Za-z0-9_-]+\.(?:jsonl|meta\.json)", path.name):
+                continue
+            if path.is_symlink() or not path.is_file() or self.owned(path) != path:
+                raise StoreError("子代理文件路径异常。")
+            raw = self.read(path)
+            if raw is None:
+                raise StoreError("子代理文件已移除。", 409)
+            inventory[path] = fingerprint(raw)
+        return inventory
+
+    def check_agents(self, snap):
+        if self.agent_inventory(snap["path"]) != snap["agents"]:
+            raise StoreError("子代理记录已变化，请重新读取后再保存。", 409)
+
+    def agent_changes(self, snap, drafts, records, mirror):
+        if not isinstance(drafts, dict):
+            raise StoreError("子代理草稿格式无效。")
+        originals, updates = {}, {}
+        linked = unmatched = 0
+        for agent, draft in drafts.items():
+            if not isinstance(draft, dict):
+                raise StoreError("子代理草稿格式无效。")
+            path, raw = self.agent_snapshot(snap["id"], agent)
+            if path not in snap["agents"] or fingerprint(raw) != draft.get("version"):
+                raise StoreError("子代理记录已变化，请重新读取。", 409)
+            originals[path] = raw
+            updates[path], changes = edit_agent_blocks(raw, snap["path"].stem, agent, draft.get("edits", []),
+                                                       draft.get("deleted"), draft.get("after"))
+            if mirror:
+                meta_path = path.with_suffix(".meta.json")
+                meta = json.loads(self.read(meta_path)) if meta_path in snap["agents"] else {}
+                count = mirror_agent_result(records, agent[6:], meta.get("toolUseId"), changes)
+                linked += count
+                unmatched += len(changes) - count
+        return originals, updates, linked, unmatched
+
+    def install_agent_copy(self, snap, destination, data, updates):
+        # Agent IDs and tool IDs are scoped to their session. Publish the parent last.
+        folder = destination.with_suffix("")
+        if folder.exists() or folder.is_symlink():
+            raise StoreError("新会话目录已存在。", 409)
+        self.check_agents(snap)
+        folder.mkdir(mode=0o700)
+        try:
+            target = folder / "subagents"
+            target.mkdir(mode=0o700)
+            old_id = snap["path"].stem.encode()
+            for path in snap["agents"]:
+                raw = updates[path] if path in updates else self.read(path)
+                if raw is None:
+                    raise StoreError("子代理文件已移除。", 409)
+                if path.suffix == ".jsonl":
+                    copied = bytearray()
+                    for line in raw.splitlines(keepends=True):
+                        if old_id in line:
+                            record = json.loads(line)
+                            rebind_session(record, snap["path"].stem, destination.stem)
+                            line = encode(record).encode() + line[len(line.rstrip(b"\r\n")):]
+                        copied.extend(line)
+                    raw = bytes(copied)
+                elif old_id in raw:
+                    meta = json.loads(raw)
+                    rebind_session(meta, snap["path"].stem, destination.stem)
+                    raw = encode(meta).encode()
+                atomic_write(target / path.name, raw)
+            self.check_agents(snap)
+            atomic_write(destination, data)
+        except Exception:
+            if not destination.exists():
+                shutil.rmtree(folder)
+            raise
+
+    def subagents(self, identifier, agent=None):
+        if agent is not None:
+            path, data = self.agent_snapshot(identifier, agent)
+            return {"name": path.name, "source": data.decode("utf-8"), "version": fingerprint(data)}
+        parent, _ = self.session(identifier)
+        files = self.agent_files(parent)
+        agents = []
+        for path in files:
+            info = {}
+            meta = path.with_suffix(".meta.json")
+            try:
+                if not meta.is_symlink() and meta.is_file() and meta.stat().st_size <= 1024 * 1024:
+                    value = json.loads(self.read(meta) or b"{}")
+                    if isinstance(value, dict):
+                        info = value
+                modified = path.stat().st_mtime_ns
+            except (OSError, ValueError, StoreError):
+                modified = 0
+            agents.append({"id": path.stem, "type": str(info.get("agentType") or "Agent")[:80],
+                           "description": str(info.get("description") or "")[:300],
+                           "modified": modified})
+        return {"agents": sorted(agents, key=lambda a: (-a["modified"], a["id"]))}
+
+    def save_agent(self, identifier, agent, version, *, line=None, block=None, value=None, backup_id=None):
+        with self.mutex, self.writer():
+            self.assert_inactive()
+            path, original = self.agent_snapshot(identifier, agent)
+            if fingerprint(original) != version:
+                raise StoreError("子代理文件已变化，请重新打开后再试。", 409)
+            if backup_id is not None:
+                manifest, data = self.backup_snapshot(identifier, backup_id)
+                if (manifest.get("kind") != "subagent" or manifest.get("agent") != agent
+                        or manifest["files"][0]["path"] != str(path.relative_to(self.home))):
+                    raise StoreError("备份与子代理不匹配。")
+            else:
+                data = edit_agent_text(original, identifier.split("/")[1], agent, line, block, value)
+            if len(data) > MAX_BYTES or not data:
+                raise StoreError("子代理文件为空或超过 180 MiB。")
+            source = data.decode("utf-8")
+            directory, _ = self.backup_data(identifier, {path: original}, "subagent", agent=agent)
+            self.assert_inactive()
+            if self.agent_snapshot(identifier, agent) != (path, original):
+                raise StoreError("子代理文件在备份期间变化，未写入。", 409)
+            atomic_write(path, data)
+            return {"version": fingerprint(data), "source": source, "backupPath": str(directory)}
+
     def metadata(self, identifier, path, records):
         prompts = [r for r in records if human(r)]
         custom, generated = "", ""
@@ -279,6 +624,7 @@ class ClaudeStore(ExcerptMixin):
         if not isinstance(cwd, str):
             cwd = path.parent.name
         return {"id": identifier, "sessionId": path.stem, "cwd": cwd,
+                "archived": archive_marker(self, identifier).is_file(),
                 "name": str(title or (text(prompts[0]) if prompts else path.stem)).strip()[:160],
                 "title": str(title or (text(prompts[0]) if prompts else path.stem)).strip()[:160],
                 "messageCount": sum(r["type"] in ("user", "assistant") for r in records)}
@@ -309,6 +655,7 @@ class ClaudeStore(ExcerptMixin):
                 continue
             group = groups.setdefault(key, {"key": key, "name": name, "threads": []})
             group["threads"].append({"id": identifier, "title": " ".join(info["name"].split()),
+                                     "subagentCount": len(self.agent_files(path)),
                                      "_mtime": stamp[0]})
         ordered = sorted(groups.values(), key=lambda g: g["name"].casefold())
         for group in ordered:
@@ -339,7 +686,10 @@ class ClaudeStore(ExcerptMixin):
             records = parse(data[path].decode("utf-8"), session_id)
             version = uuid.uuid4().hex
             info = self.metadata(identifier, path, records)
+            inventory = self.agent_inventory(path)
+            info["subagentCount"] = sum(p.suffix == ".jsonl" for p in inventory)
             self.snapshots[version] = {"id": identifier, "path": path, "metadata": info,
+                "agents": inventory,
                 "hashes": {str(p): fingerprint(raw) if raw is not None else None for p, raw in data.items()}}
             if len(self.snapshots) > 100:
                 self.snapshots.pop(next(iter(self.snapshots)))
@@ -428,12 +778,14 @@ class ClaudeStore(ExcerptMixin):
             if entry.get("threadId") == identifier and entry.get("status") in ("prepared", "recovery_required"):
                 raise StoreError("Claude 会话有未完成的保存日志，检查备份后才能继续写入。", 409)
 
-    def backup_data(self, identifier, originals, kind="manual"):
+    def backup_data(self, identifier, originals, kind="manual", *, agent=None):
         name = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12]
         directory = self.recovery_root / name
         directory.mkdir(parents=True, mode=0o700)
         manifest = {"threadId": identifier, "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "status": "snapshot", "kind": kind, "files": []}
+        if agent:
+            manifest["agent"] = agent
         for number, (path, data) in enumerate(originals.items()):
             filename = f"before-{number}.bin"
             if data is not None:
@@ -518,7 +870,8 @@ class ClaudeStore(ExcerptMixin):
             changes[history_path] = serialize(result)
         return changes
 
-    def save(self, identifier, version, source, mirror=True, _restore_history=None, _signed_source=None):
+    def save(self, identifier, version, source, mirror=True, _restore_history=None, _signed_source=None,
+             *, agent_drafts=None, _restore_agents=None):
         with self.mutex, self.writer():
             snap = self.baseline(identifier, version)
             self.check_recovery(identifier)
@@ -530,10 +883,18 @@ class ClaudeStore(ExcerptMixin):
                 raise StoreError("Claude 文件已被外部修改，请重新读取后再保存。", 409)
             records, before, repaired = prepare(source, originals[path].decode("utf-8"), session_id,
                                                signed_source=_signed_source)
+            agent_old, agent_updates, linked, unmatched = self.agent_changes(
+                snap, {} if agent_drafts is None else agent_drafts, records, mirror)
+            for agent, raw in (_restore_agents or {}).items():
+                target, agent_old_data = self.agent_snapshot(identifier, agent)
+                agent_old[target], agent_updates[target] = agent_old_data, raw
+            if agent_updates:
+                self.check_agents(snap)
+                originals.update(agent_old)
             data = serialize(records)
             if len(data) > MAX_BYTES:
                 raise StoreError("Claude 会话超过 180 MiB。")
-            updates = {path: data, **self.sidecars(path, session_id, records, before, originals)}
+            updates = {**agent_updates, path: data, **self.sidecars(path, session_id, records, before, originals)}
             if _restore_history is not None:
                 history_path = self.files(path)[2]
                 current = [json.loads(line) for line in jsonl_lines((originals[history_path] or b"").decode())]
@@ -588,9 +949,10 @@ class ClaudeStore(ExcerptMixin):
                 raise
             self.snapshots.pop(version, None)
             result = self.open(identifier)
-            return {**result, "backup": str(directory), "linkedChanges": repaired}
+            return {**result, "backup": str(directory), "linkedChanges": repaired + linked,
+                    "agentCount": len(agent_updates), "unmatched": unmatched}
 
-    def restore(self, identifier, version, backup_id):
+    def backup_snapshot(self, identifier, backup_id):
         if not isinstance(backup_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", backup_id):
             raise StoreError("Claude 备份 ID 无效。")
         directory = self.owned(self.recovery_root / backup_id)
@@ -603,6 +965,13 @@ class ClaudeStore(ExcerptMixin):
         data = self.read(directory / file["file"])
         if data is None or fingerprint(data) != file["hash"]:
             raise StoreError("Claude 备份校验失败。")
+        return manifest, data
+
+    def restore(self, identifier, version, backup_id):
+        manifest, data = self.backup_snapshot(identifier, backup_id)
+        if manifest.get("kind") == "subagent":
+            raise StoreError("子代理备份不能恢复到主会话。")
+        directory = self.owned(self.recovery_root / backup_id)
         history = None
         if len(manifest["files"]) > 2:
             item = manifest["files"][2]
@@ -617,7 +986,18 @@ class ClaudeStore(ExcerptMixin):
                 if any(not isinstance(row, dict) for row in history):
                     raise StoreError("Claude 输入历史备份格式无效。")
         session_id = identifier.split("/")[-1]
+        agents = {}
+        for index, entry in enumerate(manifest["files"][3:], 3):
+            target = Path(entry["path"])
+            if (not AGENT_FILE.fullmatch(target.name) or entry["file"] != f"before-{index}.bin"
+                    or target != Path("projects") / identifier / "subagents" / target.name):
+                raise StoreError("子代理备份路径无效。")
+            raw = self.read(directory / entry["file"])
+            if raw is None or fingerprint(raw) != entry["hash"]:
+                raise StoreError("子代理备份校验失败。")
+            agents[target.stem] = raw
         return self.save(identifier, version, data.decode("utf-8"), _restore_history=history,
+                         _restore_agents=agents,
                          _signed_source=parse(data.decode("utf-8"), session_id))
 
     def excerpt_turns(self, identifier, snap):
@@ -636,20 +1016,20 @@ class ClaudeStore(ExcerptMixin):
                 "message": {"role": "user", "content": handoff}}
 
     def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True, *,
-                           excerpt_mode=None, excerpt_title=None):
+                           excerpt_mode=None, copy_title=None, agent_drafts=None):
         with self.mutex, self.writer():
             snap = self.baseline(identifier, version)
             if not isinstance(baseline_source, str) or fingerprint(baseline_source.encode()) != snap["hashes"][str(snap["path"])]:
                 raise StoreError("Claude 原始编辑快照校验失败。", 409)
             session_id = snap["metadata"]["sessionId"]
             records, _, repaired = prepare(source, baseline_source, session_id)
+            _, agent_updates, linked, unmatched = self.agent_changes(
+                snap, {} if agent_drafts is None else agent_drafts, records, mirror)
             new_id = str(uuid.uuid4())
-            records = [r for r in records if r["type"] not in ("file-history-snapshot", "file-history-delta")]
+            records = [r for r in records if r["type"] not in ("file-history-snapshot", "file-history-delta", "custom-title")]
             for record in records:
-                for key in ("sessionId", "session_id"):
-                    if key in record and (key == "sessionId" or record[key] == session_id):
-                        record[key] = new_id
-            title = excerpt_title or snap["metadata"]["name"] + " · 编辑副本"
+                rebind_session(record, session_id, new_id)
+            title = copy_title or snap["metadata"]["name"] + " · 编辑副本"
             records.append({"type": "custom-title", "sessionId": new_id, "customTitle": title})
             destination = self.owned(snap["path"].parent / (new_id + ".jsonl"))
             data = serialize(records)
@@ -664,8 +1044,14 @@ class ClaudeStore(ExcerptMixin):
             else:
                 directory, _ = self.backup_data(identifier, {snap["path"]: baseline_source.encode()}, "copy")
                 atomic_write(directory / "draft.jsonl", source.encode())
-            atomic_write(destination, data)
+            if not excerpt_mode and snap["agents"]:
+                self.install_agent_copy(snap, destination, data, agent_updates)
+            else:
+                if not excerpt_mode:
+                    self.check_agents(snap)
+                atomic_write(destination, data)
             new_identifier = destination.parent.name + "/" + new_id
             return {"threadId": new_identifier, "title": title, "path": str(destination),
-                    "backupPath": str(directory), "linkedChanges": repaired,
+                    "backupPath": str(directory), "linkedChanges": repaired + linked, "unmatched": unmatched,
+                    "agentCount": 0 if excerpt_mode else snap["metadata"]["subagentCount"],
                     "resumeCommand": "claude --resume " + new_id}

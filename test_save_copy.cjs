@@ -120,6 +120,8 @@ with tempfile.TemporaryDirectory(prefix="save-copy-browser-") as temporary:
     await page.waitForFunction(id => !state.busy && state.sync.id !== id && !dirty(),
       originalId, { timeout: 90000 });
     const copyId = await page.evaluate(() => state.sync.id);
+    assert.equal(await page.evaluate(() => state.sync.info.metadata.name), '同步测试聊天 · V2');
+    assert.match(await page.textContent('#toast'), /归档失败/);
     const copied = await page.evaluate(() => state.source);
     assert.match(copied, /draft saved independently/);
     assert.doesNotMatch(copied, /original answer/);
@@ -130,6 +132,8 @@ with tempfile.TemporaryDirectory(prefix="save-copy-browser-") as temporary:
     const originalNow = await page.evaluate(async id =>
       (await api('/api/open?' + new URLSearchParams({ id }))).source, originalId);
     assert.equal(originalNow, original);
+    assert.ok(await page.evaluate(old => local.groups.some(group => group.key !== 'archived' &&
+      group.threads.some(row => row.id === old)), originalId));
     const items = await page.evaluate(async id =>
       (await api('/api/table?' + new URLSearchParams({ id, table: 'thread_items' }))).rows, copyId);
     assert.deepEqual(items.map(item => item.item_type).sort(),

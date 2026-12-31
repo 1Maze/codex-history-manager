@@ -100,6 +100,206 @@ class ClaudeStoreTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             self.store.create_copy(self.identifier, version, 1)
 
+    def test_subagents_scoped_to_parent_and_read_only(self):
+        directory = self.path.with_suffix("") / "subagents"
+        directory.mkdir(parents=True)
+        agent = directory / "agent-a1.jsonl"
+        agent.write_bytes(serialize([dict(self.records[1], isSidechain=True)]))
+        agent.with_suffix(".meta.json").write_text('{"agentType":"Explore","description":"inspect","private":"secret"}')
+        (directory / "agent-a2.jsonl").write_text("partial")
+        (directory / "agent-a2.meta.json").write_text("{")
+        (directory / "other.jsonl").write_text("not an agent")
+        if os.name != "nt":
+            (directory / "agent-link.jsonl").symlink_to(self.path)
+        sidebar = self.store.sidebar()
+        self.assertEqual(sidebar["total"], 1)
+        self.assertEqual(sidebar["groups"][0]["threads"][0]["subagentCount"], 2)
+        items = {r["id"]: r for r in self.store.subagents(self.identifier)["agents"]}
+        self.assertEqual(items["agent-a1"]["type"], "Explore")
+        self.assertNotIn("private", items["agent-a1"])
+        self.assertEqual(items["agent-a2"]["type"], "Agent")
+        self.assertEqual(self.store.subagents(self.identifier, "agent-a1")["source"], agent.read_text())
+        self.assertFalse(self.store.snapshots)
+        for bad in ("../agent-a1", "agent-link", "other", "", "agent-a1.jsonl"):
+            with self.assertRaises(StoreError):
+                self.store.subagents(self.identifier, bad)
+        with self.assertRaises(StoreError):
+            self.store.open(self.identifier + "/subagents/agent-a1")
+
+    def test_agent_save_and_restore_isolated(self):
+        directory = self.path.with_suffix("") / "subagents"
+        directory.mkdir(parents=True)
+        target = directory / "agent-one.jsonl"
+        sibling = directory / "agent-two.jsonl"
+        parent = self.path.read_bytes()
+        original = serialize([{"type": "fork-context-ref", "parentSessionId": SESSION},
+                              *[dict(r, isSidechain=True, agentId="one") for r in self.records[1:7]]])
+        target.write_bytes(original)
+        sibling.write_bytes(original)
+        version = self.store.subagents(self.identifier, "agent-one")["version"]
+        def save(**kwargs):
+            return self.store.save_agent(self.identifier, "agent-one", version, **kwargs)
+        for line, block in [(3, 0), (3, 2), (4, 0), (1, 0), (2, -1), (2, True)]:
+            with self.assertRaises(StoreError):
+                save(line=line, block=block, value="bad")
+        with patch.object(self.store, "active", return_value=True), self.assertRaises(StoreError):
+            save(line=2, block=0, value="busy")
+        self.assertEqual(target.read_bytes(), original)
+        edited = save(line=3, block=1, value="edited reply")
+        rows = [json.loads(s) for s in edited["source"].splitlines()]
+        self.assertEqual(rows[2]["message"]["content"][1]["text"], "edited reply")
+        self.assertEqual(rows[2]["message"]["content"][0]["signature"], "keep-signature")
+        self.assertEqual(rows[2]["message"]["content"][2]["id"], "tool-one")
+        self.assertNotIn("requestRef", rows[2])
+        self.assertNotIn("api-request", edited["source"])
+        with self.assertRaisesRegex(StoreError, "文件已变化"):
+            save(line=2, block=0, value="stale")
+        backup = self.store.backups(self.identifier)["rows"][0]
+        self.assertEqual(backup["agent"], "agent-one")
+        with self.assertRaises(StoreError):
+            self.store.restore(self.identifier, self.store.open(self.identifier)["version"], backup["backupId"])
+        with self.assertRaises(StoreError):
+            self.store.save_agent(self.identifier, "agent-two", version, backup_id=backup["backupId"])
+        version = edited["version"]
+        edited = save(line=2, block=0, value="edited prompt")
+        self.assertIn("edited prompt", edited["source"])
+        version = edited["version"]
+        save(backup_id=backup["backupId"])
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(sibling.read_bytes(), original)
+        self.assertEqual(self.path.read_bytes(), parent)
+
+    def make_group(self):
+        directory = self.path.with_suffix("") / "subagents"
+        directory.mkdir(parents=True)
+        first = directory / "agent-one.jsonl"
+        other = directory / "agent-two.jsonl"
+        child = [{"type": "fork-context-ref", "parentSessionId": SESSION},
+                 dict(self.records[1], isSidechain=True, agentId="one"),
+                 dict(self.records[4], isSidechain=True, agentId="one", parentUuid=USER)]
+        first.write_bytes(serialize(child))
+        first.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "tool-one", "agentType": "Explore"}))
+        other.write_bytes(serialize([dict(child[1], agentId="two")]))
+        self.records[2]["message"]["content"][2]["input"] = {"prompt": "question one"}
+        self.records[3]["message"]["content"][0]["content"] = "final answer"
+        self.records[3]["toolUseResult"] = {"agentId": "one", "content": "final answer"}
+        self.path.write_bytes(serialize(self.records))
+        opened = self.store.open(self.identifier)
+        draft = {"agent-one": {"version": self.store.subagents(self.identifier, "agent-one")["version"],
+                 "edits": [{"line": 2, "block": 0, "value": "new task"},
+                           {"line": 3, "block": 0, "value": "new result"}]}}
+        return first, other, opened, draft
+
+    def test_group_copy_and_save_restore(self):
+        first, other, opened, drafts = self.make_group()
+        before = {p: p.read_bytes() for p in (first, other, self.path)}
+        source = opened["source"].replace("answer one", "parent edit")
+        copied = self.store.create_edited_copy(self.identifier, opened["version"], source,
+                                                opened["source"], agent_drafts=drafts)
+        self.assertEqual(copied["agentCount"], 2)
+        folder = Path(copied["path"]).with_suffix("") / "subagents"
+        self.assertEqual(json.loads((folder / first.with_suffix(".meta.json").name).read_text())["toolUseId"], "tool-one")
+        for p in (first, other):
+            self.assertNotIn(SESSION, (folder / p.name).read_text())
+            self.assertIn(folder.parent.name, (folder / p.name).read_text())
+        self.assertIn("new result", (folder / first.name).read_text())
+        self.assertIn("question one", (folder / other.name).read_text())
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        saved = self.store.save(self.identifier, opened["version"], source, agent_drafts=drafts)
+        self.assertEqual(saved["unmatched"], 0)
+        self.assertIn("parent edit", saved["source"])
+        self.assertIn("new task", saved["source"])
+        self.assertIn("new result", first.read_text())
+        self.assertEqual(saved["source"].count("new result"), 2)
+        self.assertIn("final answer", saved["source"])
+        self.assertEqual(other.read_bytes(), before[other])
+        restored = self.store.restore(self.identifier, saved["version"], Path(saved["backup"]).name)
+        self.assertEqual(first.read_bytes(), before[first])
+        self.assertNotIn("new result", restored["source"])
+
+    def test_agent_delete_tool_and_restore(self):
+        first, other, _, drafts = self.make_group()
+        rows = [dict(r, isSidechain=True) for r in self.records[1:5]]
+        rows[0]["parentUuid"] = "external"
+        original = serialize(rows)
+        first.write_bytes(original)
+        opened = self.store.open(self.identifier)
+        version = self.store.subagents(self.identifier, "agent-one")["version"]
+        preview = lambda deleted: self.store.preview_agent_delete(self.identifier, "agent-one", version, deleted)["plan"]
+        self.assertEqual(preview([2]), {2: None, 3: None, 4: {"parentUuid": USER}})
+        self.assertEqual(preview([1])[2]["parentUuid"], "external")
+        for invalid in ([True], [0], [5], [1, 2, 4]):
+            with self.assertRaises(StoreError):
+                preview(invalid)
+        self.assertEqual(first.read_bytes(), original)
+        saved = self.store.save(self.identifier, opened["version"], opened["source"],
+                                agent_drafts={"agent-one": {"version": version, "deleted": [2]}})
+        self.assertNotIn("tool-one", first.read_text())
+        self.assertEqual(json.loads(first.read_text().splitlines()[-1])["parentUuid"], USER)
+        self.assertIn("tool-one", saved["source"])
+        self.store.restore(self.identifier, saved["version"], Path(saved["backup"]).name)
+        self.assertEqual(first.read_bytes(), original)
+
+    def test_agent_bulk_and_cutoff(self):
+        from claude_store import edit_agent_blocks
+        rows = self.records[1:5] + [{"type": "future-record"}]
+        raw = serialize(rows)
+        data, _ = edit_agent_blocks(raw, SESSION, "agent-one", [], [1, 3], after=4)
+        kept = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual([r["uuid"] for r in kept], [ASSISTANT, FINAL])
+        self.assertIsNone(kept[0]["parentUuid"])
+        self.assertEqual(kept[1]["parentUuid"], ASSISTANT)
+        for after in (True, 0, 5, 6, 1):
+            with self.assertRaises(StoreError):
+                edit_agent_blocks(raw, SESSION, "agent-one", [], [1], after=after)
+
+    def test_agent_delete_keeps_mixed_results(self):
+        from claude_store import edit_agent_blocks
+        rows = self.records[1:5]
+        rows[2]["message"]["content"].append({"type": "text", "text": "keep"})
+        data, _ = edit_agent_blocks(serialize(rows), SESSION, "agent-one",
+                                    [{"line": 3, "block": 0, "value": "edited"}], [2])
+        retained = json.loads(data.splitlines()[1])
+        self.assertEqual(retained["message"]["content"], [{"type": "text", "text": "edited"}])
+        self.assertEqual(retained["parentUuid"], USER)
+
+    def test_group_failure_rolls_back_and_detects_stale_agent(self):
+        first, other, opened, drafts = self.make_group()
+        drafts["agent-two"] = {"version": self.store.subagents(self.identifier, "agent-two")["version"],
+                               "edits": [{"line": 1, "block": 0, "value": "second edit"}]}
+        original_other = other.read_bytes()
+        before = first.read_bytes()
+        def fail_parent(path, data):
+            if path == self.path.resolve():
+                self.assertIn("new result", first.read_text())
+                self.assertIn("second edit", other.read_text())
+                raise OSError("injected")
+            atomic_write(path, data)
+        with patch("claude_store.atomic_write", fail_parent), self.assertRaises(OSError):
+            self.store.save(self.identifier, opened["version"], opened["source"], agent_drafts=drafts)
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(other.read_bytes(), original_other)
+        self.assertEqual(self.path.read_text(), opened["source"])
+        opened = self.store.open(self.identifier)
+        first.write_bytes(before + b"\n")
+        with self.assertRaises(StoreError):
+            self.store.create_edited_copy(self.identifier, opened["version"], opened["source"],
+                                           opened["source"], agent_drafts=drafts)
+        self.assertEqual(self.store.sidebar()["total"], 1)
+
+    def test_group_copy_write_failure_cleans_destination(self):
+        first, other, opened, drafts = self.make_group()
+        before = set(self.path.parent.iterdir())
+        def fail_child(path, data):
+            if path.name == other.name:
+                raise OSError("injected")
+            atomic_write(path, data)
+        with patch("claude_store.atomic_write", fail_child), self.assertRaises(OSError):
+            self.store.create_edited_copy(self.identifier, opened["version"], opened["source"],
+                                          opened["source"], agent_drafts=drafts)
+        self.assertEqual(before, set(self.path.parent.iterdir()))
+        self.assertIn("final answer", first.read_text())
+
     def test_discovery_and_open_are_read_only(self):
         before = self.path.read_bytes()
         sidebar = self.store.sidebar()

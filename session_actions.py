@@ -12,8 +12,40 @@ from store import (HISTORY_TABLES, ROLLOUT_IDENTITY, UUID_PATTERN, StoreError,
 
 
 def archive_marker(store, identifier):
-    # Providers without a common native archive format keep a workbench-only flag.
+    # Claude local flags and legacy Antigravity flags awaiting native sync.
     return store.home / ".chat-sync-archive" / fingerprint(identifier.encode())
+
+
+def copy_options(store, provider, identifier, version):
+    """Suggest a short title, including versions made from an older branch."""
+    with store.mutex:
+        snap = store.snapshots.get(version) if isinstance(version, str) else None
+        if not snap or snap.get("threadId" if provider == "codex" else "id") != identifier:
+            raise StoreError("会话快照已失效，请重新读取。", 409)
+        if provider == "codex":
+            meta, _ = store.thread(identifier)
+            archived = bool(meta["archived"])
+        else:
+            meta = snap["metadata"]
+            archived = bool(meta.get("archived")) or archive_marker(store, identifier).is_file()
+        base = " ".join((meta.get("name") or meta.get("title") or "未命名会话").split())
+        number, legacy_copies = 1, 0
+        while match := re.search(r" · (?:编辑副本|对话截选|恢复副本|V([1-9][0-9]{0,8}))$", base):
+            if match[1]:
+                number = max(number, int(match[1]))
+            else:
+                legacy_copies += 1
+            base = base[:match.start()].rstrip()
+        number += legacy_copies
+        base = base[:120].rstrip() or "未命名会话"
+        prefix = base + " · V"
+        # Sidebar titles include archived sessions, even when their projects are collapsed.
+        for group in store.sidebar(query=prefix, limit=1000000)["groups"]:
+            for row in group["threads"]:
+                title = row["title"]
+                if title.startswith(prefix) and re.fullmatch("[1-9][0-9]{0,8}", title[len(prefix):]):
+                    number = max(number, int(title[len(prefix):]))
+        return {"base": base, "title": prefix + str(number + 1), "archived": archived}
 
 
 def mark_missing_sessions(store, provider, rows):
@@ -34,7 +66,7 @@ def mark_missing_sessions(store, provider, rows):
             row.update(restorable=False, sessionMissing=True)
 
 
-def change_session(store, maintenance, provider, action, identifier, version, confirmation=None):
+def change_session(store, maintenance, provider, action, identifier, version, confirmation=None, *, after_copy=False):
     if action not in ("archive", "unarchive", "delete"):
         raise StoreError("未知会话操作。")
     if action == "delete" and confirmation != "删除会话":
@@ -60,17 +92,30 @@ def change_session(store, maintenance, provider, action, identifier, version, co
                 marker = archive_marker(store, identifier)
                 if marker.parent.is_symlink() or marker.is_symlink():
                     raise StoreError("归档标记路径无效。", 409)
-                if action != "delete":
-                    path = store.session(identifier)[0] if provider == "claude" else store.conversation_path(identifier)
+                if action != "delete" and provider == "antigravity":
+                    archived = action == "archive"
+                    # Undoing an old workbench-only flag need not touch a live conversation.
+                    if archived or not marker.exists() or snap["metadata"].get("archived"):
+                        store.set_archived(identifier, snap, archived)
+                    marker.unlink(missing_ok=True)
+                    result = {"archived": archived}
+                elif action != "delete":
+                    path = store.session(identifier)[0]
                     if path != snap["path"]:
                         raise StoreError("会话路径发生变化，请刷新。", 409)
                     if action == "archive":
+                        if after_copy:
+                            store.assert_inactive()
+                            store.check_agents(snap)
+                            data = store.read(path)
+                            if data is None or fingerprint(data) != snap["hashes"][str(path)]:
+                                raise StoreError("上一版有新内容，已保留在原项目。", 409)
                         marker.parent.mkdir(mode=0o700, exist_ok=True)
                         atomic_write(marker, b"")
                     else:
                         marker.unlink(missing_ok=True)
-                    return {"archived": action == "archive"}
-                if provider == "claude":
+                    result = {"archived": action == "archive"}
+                elif provider == "claude":
                     result = _delete_claude(store, identifier, snap, marker)
                 else:
                     result = _delete_antigravity(store, identifier, snap, marker)

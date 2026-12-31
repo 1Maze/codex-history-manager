@@ -17,7 +17,8 @@ function toast(message) {
   $('toast').textContent = message; $('toast').hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 5000);
 }
-function dirty() { return state.draft !== null || state.source !== state.baseline ||
+function agentDraftCount() { return Object.keys(state.sync?.agentDrafts || {}).length; }
+function dirty() { return agentDraftCount() > 0 || state.draft !== null || state.source !== state.baseline ||
   !!(transcript.edit && transcript.edit.value !== transcript.edit.originalValue); }
 function splitSource(text) {
   const rows = []; const linePattern = /([^\r\n]*)(\r\n|\r|\n|$)/g;
@@ -105,17 +106,86 @@ function recordTitle(row) {
   }
   return `${Object.keys(row.value).length} 个字段`;
 }
-const safeguardPattern = /saf[ae]guards?/i;
-function hasSafeguard(row) {
-  return safeguardPattern.test(row.raw) ||
-    (!row.error && row.raw.includes('\\u') && safeguardPattern.test(JSON.stringify(row.value)));
+const safeguardPattern = /saf[ae]guards?|safety\s+classifier/i;
+function safeguardMatch(row) {
+  return safeguardPattern.exec(row.raw) ||
+    (!row.error && row.raw.includes('\\u') && safeguardPattern.exec(JSON.stringify(row.value)));
 }
+function hasSafeguard(row) { return !!safeguardMatch(row); }
+const safeguardNav = { hits: [], cursor: -1 };
+function renderSafeguardNav() {
+  const nav = safeguardNav, inherited = state.sync?.inherited;
+  if (nav.source !== state.source || nav.inherited !== inherited || nav.sync !== state.sync) {
+    Object.assign(nav, { source: state.source, inherited, sync: state.sync, hits: [], cursor: -1 });
+    const options = document.createDocumentFragment();
+    options.append(new Option('选择记录跳转', '', true, true));
+    function collect(rows, history, prefix) {
+      rows.forEach((row, index) => {
+        const match = safeguardMatch(row);
+        if (!match) return;
+        const snippet = match.input.slice(Math.max(0, match.index - 22), match.index + 48).replace(/\s+/g, ' ');
+        options.append(new Option(`${prefix}#${index + 1} · ${snippet}`, String(nav.hits.length)));
+        nav.hits.push({ index, history });
+      });
+    }
+    (inherited || []).forEach((source, i) => {
+      source.rows ||= splitSource(source.source);
+      collect(source.rows, source, `继承 ${i + 1} · `);
+    });
+    collect(state.rows, null, '');
+    $('safeguard-list').replaceChildren(options);
+    $('safeguard-nav').hidden = !nav.hits.length;
+  }
+  $('safeguard-count').textContent = (nav.cursor < 0 ? '' : `${nav.cursor + 1}/`) + nav.hits.length;
+  $('safeguard-next').setAttribute('aria-label', `定位下一条 Safeguard 记录，共 ${nav.hits.length} 条`);
+  $('safeguard-next').disabled = $('safeguard-list').disabled = state.busy;
+}
+function jumpSafeguard(choice) {
+  if (state.busy) return;
+  const nav = safeguardNav, requested = nav.hits[choice];
+  if (state.view === 'source') flushSource();
+  if (!finishDraft()) return;
+  renderSafeguardNav();
+  if (requested && nav.hits[choice] !== requested) {
+    toast('记录已更新，请重新选择。'); return;
+  }
+  if (!nav.hits.length) { toast('当前没有 Safeguard 记录。'); return; }
+  nav.cursor = choice ?? (nav.cursor + 1) % nav.hits.length;
+  const { index, history } = nav.hits[nav.cursor];
+  if (history) {
+    renderSafeguardNav();
+    const row = history.rows[index], text = row.error ? row.raw : JSON.stringify(row.value, null, 2);
+    const match = safeguardPattern.exec(text), mark = document.createElement('mark');
+    mark.textContent = match[0];
+    $('history-source-title').textContent = `${history.path?.split(/[\\/]/).pop() || '继承历史'} · #${index + 1} · 只读`;
+    $('history-source-data').replaceChildren(text.slice(0, match.index), mark, text.slice(match.index + match[0].length));
+    $('history-source-dialog').showModal();
+    mark.scrollIntoView({ block: 'center', inline: 'center' });
+    return;
+  }
+  locateRecord(index);
+  const editor = $('editor'), match = safeguardPattern.exec(editor.value);
+  if (!match) return;
+  editor.setSelectionRange(match.index, match.index + match[0].length);
+  const before = editor.value.slice(0, match.index), style = getComputedStyle(editor);
+  const measure = document.createElement('canvas').getContext('2d');
+  measure.font = style.font;
+  editor.scrollTop = (before.split('\n').length - 1) * parseFloat(style.lineHeight) - editor.clientHeight / 2;
+  editor.scrollLeft = measure.measureText(before.slice(before.lastIndexOf('\n') + 1)).width - editor.clientWidth / 2;
+  updateCursor();
+}
+$('safeguard-next').onclick = () => jumpSafeguard();
+$('safeguard-list').onchange = event => {
+  const value = event.target.value;
+  event.target.value = '';
+  if (value !== '') jumpSafeguard(Number(value));
+};
 function markSafeguard(container, heading) {
   container.classList.add('has-safeguard');
   const badge = document.createElement('span');
   badge.className = 'safeguard-badge';
   badge.textContent = 'Safeguard';
-  badge.title = '记录中包含 safeguard 或 safaguard 关键词';
+  badge.title = '记录中包含 safeguard、safaguard 或 safety classifier';
   heading.append(badge);
 }
 function renderList() {
@@ -192,9 +262,15 @@ function updateCursor() {
   const lines = before.split('\n'); $('cursor').textContent = `Ln ${lines.length}, Col ${lines.at(-1).length + 1}`;
 }
 function renderStatus() {
+  renderSafeguardNav();
   const errors = state.rows.filter((row) => row.error).length;
   const error = currentError(); $('validation').hidden = !error; $('validation-text').textContent = error ?? '';
   $('dirty').hidden = !dirty(); document.title = `${dirty() ? '* ' : ''}${state.name || 'JSONL 编辑器'}`;
+  $('dirty').textContent = agentDraftCount() ? `未保存 · ${agentDraftCount()} 个子代理` : '未保存';
+  for (const button of document.querySelectorAll('[data-agent-id]')) {
+    button.classList.toggle('staged', button.dataset.parentId === state.sync?.id &&
+      !!state.sync.agentDrafts?.[button.dataset.agentId]);
+  }
   $('summary').textContent = `${state.rows.length} 条记录${errors ? ` · ${errors} 行错误` : ''}`;
   $('file-meta').textContent = `UTF-8 · ${state.source.includes('\r\n') ? 'CRLF' : 'LF'} · ${new Blob([state.source]).size.toLocaleString()} B`;
   $('save').disabled = !state.opened || state.busy;
@@ -244,7 +320,9 @@ function renderStatus() {
   $('restore-all-projects').disabled = state.busy || !local.ignoredProjects.size;
   document.querySelectorAll('.project-menu-trigger, .session-menu-trigger, .ignored-project-row button').forEach((button) => { button.disabled = state.busy; });
   document.querySelectorAll('.project-more, .project-less').forEach((button) => { button.disabled = state.busy || button.dataset.loading === 'true'; });
-  $('mirror-messages').disabled = !state.sync || state.busy || local.provider === 'claude';
+  $('mirror-messages').disabled = !state.sync || state.busy || (local.provider === 'claude' && !agentDraftCount());
+  $('mirror-messages').parentElement.title = local.provider === 'claude' ?
+    '仅联动能通过子代理或工具调用 ID 确认且原文完全相同的消息' : '保存时联动同 ID 的单段文本消息副本及删除';
   document.querySelectorAll('.project-grip').forEach((grip) => {
     grip.disabled = state.busy || !!$('chat-search').value.trim() || !!local.searchScope || visibleProjectGroups().length < 2;
   });
@@ -532,6 +610,7 @@ $('editor').onkeydown = (event) => {
 };
 document.addEventListener('keydown', (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    if ($('agent-dialog').open) { event.preventDefault(); return; }
     event.preventDefault(); flushSource(); saveFile(event.shiftKey);
   }
 });
@@ -668,7 +747,8 @@ async function loadBackups() {
       const meta = document.createElement('span');
       const date = backup.createdAt && Number.isFinite(Date.parse(backup.createdAt)) ?
         new Date(backup.createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : backup.backupId;
-      const kind = backup.kind === 'delete' ? '删除前备份' : backup.kind;
+      const kind = backup.kind === 'subagent' ? '子代理 · ' + backup.agent :
+        backup.kind === 'delete' ? '删除前备份' : backup.kind;
       meta.textContent = `${date} · ${(backup.fileBytes / 1024).toFixed(1)} KiB · ${kind} · ${backup.status}`;
       details.append(title, meta);
       const location = messageButton('copy', '复制备份路径', async () => {
@@ -711,6 +791,20 @@ async function deleteBackup(backup) {
 }
 async function restoreBackup(backup) {
   if (state.busy) return;
+  if (backup.kind === 'subagent' && local.provider === 'claude') {
+    if (state.sync?.id === backup.threadId && agentDraftCount()) { toast('请先处理子代理暂存修改。'); return; }
+    state.busy = true; renderStatus();
+    try {
+      const target = { id: backup.threadId, agent: backup.agent };
+      const { version } = await api('/api/subagents?' + new URLSearchParams(target));
+      if (!await confirmAction('恢复子代理记录？',
+        `仅恢复 ${backup.agent}.jsonl，恢复前会备份当前文件。请先退出 Claude Code。`, '恢复子代理')) return;
+      await api('/api/subagents/save', { ...target, version, backupId: backup.backupId });
+      await loadBackups(); toast('子代理记录已恢复。');
+    } catch (error) { toast('恢复失败：' + error.message); }
+    finally { state.busy = false; renderStatus(); }
+    return;
+  }
   if (!state.sync || state.sync.id !== backup.threadId) {
     await openChat(backup.threadId);
     if (state.sync?.id !== backup.threadId) return;
@@ -813,18 +907,12 @@ async function createRecoveryCopy() {
   const description = mode === 'conversation' ?
     `保留 ${local.recoveryPlan.selectedTurns} 个完整轮次、${local.recoveryPlan.selectedToolCalls} 次工具调用及返回值，保持用户和助手角色。` :
     '创建仅含当前续聊文本的一条用户消息，工具和推理记录不会复制。';
-  if (!await confirmAction('备份并创建独立副本？',
-    description + ' 原会话不会裁剪，创建前自动备份。未验证模型续聊。', '备份并创建')) return;
   state.busy = true; renderStatus();
-  let created = null;
   try {
-    created = await api('/api/recovery/create', { id: state.sync.id, version: local.recoveryPlan.version,
-      keep: local.recoveryPlan.selectedTurns, indices: selectedIndices(), handoff: $('recovery-handoff').value, mode });
-    state.sync.backup = created.backupPath;
-    toast('独立副本已创建，原会话已备份且未裁剪。');
-  } catch (error) { toast(`创建恢复副本失败：${error.message}`); }
-  finally { state.busy = false; renderStatus(); }
-  if (created) { await refreshChats(); await openChat(created.threadId); }
+    await createSessionCopy('/api/recovery/create', { id: state.sync.id, version: local.recoveryPlan.version,
+      keep: local.recoveryPlan.selectedTurns, indices: selectedIndices(), handoff: $('recovery-handoff').value, mode },
+      '备份并创建独立副本？', description + ' 创建前自动备份，原会话不会裁剪。未验证模型续聊。', '备份并创建');
+  } finally { state.busy = false; renderStatus(); }
 }
 function exportHandoff() {
   const text = $('recovery-handoff').value;
@@ -902,9 +990,12 @@ async function locateMessageSource(message) {
       (recordId ? item.recordId === recordId : item.key === key));
     if (!current) { toast('父会话中的对应消息已发生变化。'); return; }
   }
-  state.selected = current.rowIndex; state.view = 'record';
+  locateRecord(current.rowIndex);
+}
+function locateRecord(index) {
+  state.selected = index; state.view = 'record';
   $('search').value = ''; $('clear-search').hidden = true; $('errors-only').checked = false; state.typeFilter = '';
-  state.page = Math.floor(current.rowIndex / state.pageSize);
+  state.page = Math.floor(index / state.pageSize);
   switchMode('jsonl'); render();
   $('records').querySelector('.record-item.selected')?.scrollIntoView({ block: 'nearest' });
   $('editor').focus({ preventScroll: true });
@@ -1021,7 +1112,13 @@ function renderConversation() {
       const icon = document.createElement('i'); icon.dataset.lucide = 'save';
       const label = document.createElement('span'); label.textContent = '保存修改'; save.append(icon, label);
       save.onclick = async () => { if (!state.busy && applyMessageEdit()) await saveFile(); };
-      controls.append(count, cancel, save); article.append(editor, controls); fragment.append(article);
+      controls.append(count, cancel);
+      if (state.sync?.provider === 'claude') {
+        const stage = document.createElement('button'); stage.className = 'button'; stage.textContent = '暂存修改';
+        stage.onclick = () => { if (!state.busy && applyMessageEdit()) toast('已暂存，可继续编辑子代理。'); };
+        controls.append(stage);
+      }
+      controls.append(save); article.append(editor, controls); fragment.append(article);
       continue;
     }
     const content = document.createElement('div'); content.className = 'message-markdown';
@@ -1176,7 +1273,10 @@ function openProjectMenu(event, group, anchor) {
 function openSessionMenu(event, row, group, anchor) {
   if (state.busy) return;
   const menu = $('session-context-menu'), archived = group.key === 'archived';
-  menu.querySelector('[data-action=archive]').hidden = archived;
+  const archive = menu.querySelector('[data-action=archive]');
+  archive.hidden = archived && !row.archivePending;
+  archive.querySelector('span').textContent = row.archivePending ? '同步归档到 Antigravity' :
+    local.provider === 'claude' ? '仅在工作台归档' : '归档会话';
   menu.querySelector('[data-action=unarchive]').hidden = !archived;
   showContextMenu(event, menu, anchor);
   local.menuSession = row;
@@ -1288,6 +1388,285 @@ function moveProjectDrag(event) {
   }
   if (drag.active) { event.preventDefault(); updateProjectDrop(drag); }
 }
+function subagentList(parent) {
+  const list = document.createElement('details'), label = document.createElement('summary');
+  const items = document.createElement('div');
+  list.className = 'subagent-list';
+  label.textContent = `子代理 · ${parent.subagentCount}`;
+  list.append(label, items);
+  list.ontoggle = async () => {
+    if (!list.open || !list.isConnected || items.childElementCount) return;
+    items.textContent = '正在加载…';
+    try {
+      const { agents } = await api('/api/subagents?' + new URLSearchParams({ id: parent.id }));
+      items.textContent = agents.length ? '' : '暂无子代理记录';
+      agents.forEach((agent, i) => {
+        const button = document.createElement('button');
+        button.textContent = `${i + 1}. ${agent.type} · ${agent.description || agent.id}`;
+        button.title = button.textContent + '\n' + agent.id;
+        button.dataset.parentId = parent.id; button.dataset.agentId = agent.id;
+        button.classList.toggle('staged', state.sync?.id === parent.id && !!state.sync.agentDrafts?.[agent.id]);
+        button.onclick = async () => {
+          if (state.busy) return;
+          if (state.sync?.id !== parent.id) await openChat(parent.id);
+          if (state.sync?.id === parent.id && local.provider === 'claude') openSubagent(parent.id, agent);
+        };
+        items.append(button);
+      });
+    } catch (error) { items.textContent = error.message; }
+  };
+  return list;
+}
+
+// Keep sidechain records out of the editable session and its undo history.
+function agentConversation(rows, edit, agentControls) {
+  const fragment = document.createDocumentFragment(), names = new Map();
+  for (const row of rows) {
+    const record = row.value;
+    if (!['user', 'assistant'].includes(record?.type) || record.isMeta) continue;
+    const content = record.message?.content;
+    const blocks = Array.isArray(content) ? content : [{ type: 'text', text: content }];
+    for (const [index, block] of blocks.entries()) {
+      if (!block) continue;
+      const tool = ['tool_use', 'tool_result'].includes(block.type);
+      if (!tool && (block.type !== 'text' || !block.text)) continue;
+      const entry = document.createElement(tool ? 'details' : 'article');
+      const header = document.createElement(tool ? 'summary' : 'strong');
+      const body = document.createElement(tool ? 'pre' : 'div');
+      if (tool) {
+        const call = block.type === 'tool_use';
+        if (call) names.set(block.id, block.name);
+        const name = call ? block.name : names.get(block.tool_use_id) || block.tool_use_id;
+        header.textContent = `${call ? '工具调用' : block.is_error ? '工具错误' : '工具返回'} · ${name || '工具'}`;
+        const value = call ? block.input : block.content;
+        body.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      } else {
+        header.textContent = record.type === 'user' ? '用户' : '子代理';
+        body.className = 'message-markdown';
+        body.innerHTML = window.ChatTranscript.markdown(String(block.text), window.marked);
+        entry.append(messageButton('pencil', `编辑子代理第 ${row.line} 行文本`,
+          () => edit(row.line, index, block.text, entry)));
+      }
+      header.append(` · #${row.line} `);
+      entry.dataset.agentRow = row.line;
+      (tool ? header : entry).prepend(agentControls(row));
+      if (hasSafeguard(row)) markSafeguard(entry, header);
+      entry.append(header, body); fragment.append(entry);
+    }
+  }
+  if (!fragment.childElementCount) fragment.append('没有可显示的对话，可查看原始 JSONL。');
+  return fragment;
+}
+
+const agentPlan = Symbol('agentDeletionPreview');
+let agentRequest = 0;
+async function openSubagent(id, agent) {
+  const request = ++agentRequest, dialog = $('agent-dialog'), content = $('agent-content');
+  const chat = $('agent-chat'), raw = $('agent-json'), next = $('agent-next'), hits = $('agent-hits');
+  const drafts = state.sync.agentDrafts ||= {};
+  const bulk = $('agent-delete-selected'), clear = $('agent-clear-selection'), selected = new Set();
+  function selectionStatus() {
+    bulk.disabled = !selected.size;
+    bulk.textContent = `删除所选 (${selected.size})`;
+    clear.hidden = !selected.size;
+  }
+  selectionStatus();
+  const discard = $('agent-discard'); discard.hidden = true;
+  $('agent-title').textContent = agent.type + (agent.description ? ' · ' + agent.description : '');
+  $('agent-file').textContent = agent.id + '.jsonl';
+  content.textContent = '正在加载…';
+  next.hidden = hits.hidden = true;
+  chat.disabled = raw.disabled = true;
+  dialog.onclose = () => {
+    agentRequest++;
+    content.replaceChildren(); hits.replaceChildren();
+    bulk.onclick = clear.onclick = discard.onclick = next.onclick = hits.onchange = chat.onclick = raw.onclick = null;
+  };
+  dialog.showModal();
+  try {
+    const data = await api('/api/subagents?' + new URLSearchParams({ id, agent: agent.id }));
+    if (!dialog.open || request !== agentRequest) return;
+    if (drafts[agent.id] && drafts[agent.id].version !== data.version) {
+      content.textContent = '磁盘记录已变化。请复制下方暂存内容，再重新读取主会话。' +
+        (drafts[agent.id].deleted?.length ? ' 暂存删除行号：' + drafts[agent.id].deleted.join(', ') : '');
+      if (drafts[agent.id].after) content.append(` 已暂存删除第 ${drafts[agent.id].after} 行之后的记录。`);
+      for (const edit of drafts[agent.id].edits) {
+        const line = document.createElement('pre');
+        line.dataset.line = edit.line;
+        line.textContent = edit.value;
+        content.append(line);
+      }
+      return;
+    }
+    let rows, matches;
+    let cursor = -1, view;
+    discard.onclick = async () => {
+      if (await confirmAction('撤销此子代理的全部暂存？', '其他子代理和主会话草稿会保留。', '撤销暂存')) {
+        delete drafts[agent.id]; clearSelection(); loadRows(view);
+      }
+    };
+    function clearSelection() {
+      selected.clear();
+      content.querySelectorAll('.agent-check:checked').forEach(box => { box.checked = false; });
+      selectionStatus();
+    }
+    clear.onclick = clearSelection;
+    bulk.onclick = () => stageDeletion([...selected].sort((a, b) => a - b));
+    function agentControls(row) {
+      const group = document.createDocumentFragment();
+      const check = document.createElement('input');
+      check.type = 'checkbox'; check.className = 'agent-check'; check.value = row.line;
+      check.setAttribute('aria-label', `选择子代理第 ${row.line} 行记录`);
+      check.checked = selected.has(row.line);
+      check.onchange = () => {
+        if (check.checked) selected.add(row.line); else selected.delete(row.line);
+        for (const box of content.querySelectorAll(`.agent-check[value="${row.line}"]`)) box.checked = check.checked;
+        selectionStatus();
+      };
+      group.append(check, messageButton('trash-2', `删除子代理第 ${row.line} 行记录`,
+        () => stageDeletion([row.line]), 'agent-remove'));
+      if (row.line < rows.at(-1).line) {
+        group.append(messageButton('list-x', `删除子代理第 ${row.line} 行之后的所有记录（保留本行）`,
+          () => stageDeletion([], row.line), 'agent-after'));
+      }
+      return group;
+    }
+    async function stageDeletion(numbers, cutoff) {
+      const current = drafts[agent.id];
+      const draft = current || { version: data.version, edits: [] };
+      const deleted = [...(draft.deleted || []), ...numbers];
+      const after = cutoff ?? draft.after;
+      const previous = draft[agentPlan] || {};
+      try {
+        const { plan } = await api('/api/subagents/preview-delete', { id, agent: agent.id, version: data.version, deleted, after });
+        if (request !== agentRequest || !dialog.open || drafts[agent.id] !== current || $('confirm-dialog').open) return;
+        const removed = rows.filter(r => plan[r.line] === null).map(r => r.line);
+        const targets = new Set(numbers);
+        const extra = removed.filter(n => !targets.has(n) && (!cutoff || n <= cutoff));
+        const partial = rows.filter(r => (plan[r.line]?.skip?.length || 0) > (previous[r.line]?.skip?.length || 0));
+        const description = cutoff
+          ? `保留第 ${cutoff} 行，删除之后的全部 ${removed.length - extra.length} 条记录，包括对话视图未显示的记录。`
+          : `删除第 ${numbers.slice(0, 10).join('、')}${numbers.length > 10 ? '…' : ''} 行，共 ${numbers.length} 条整行记录，包含各行的全部内容。`;
+        const message = description +
+          (extra.length ? ' 同时清理关联行：' + extra.slice(0, 10).join('、') + (extra.length > 10 ? ` 等 ${extra.length} 行。` : '。') : '') +
+          (partial.length ? ` 另有 ${partial.length} 行将移除关联工具返回。` : '') +
+          ' 主会话原文保留。删除会先暂存，在主会话保存后生效。';
+        if (!await confirmAction(cutoff ? '删除后续所有记录？' : '删除子代理记录？', message, '暂存删除')) return;
+        const edits = draft.edits.filter(e => plan[e.line] !== null).map(e => {
+          let original = e.block;
+          for (const i of previous[e.line]?.skip || []) if (i <= original) original++;
+          return { ...e, block: original - (plan[e.line]?.skip || []).filter(i => i < original).length };
+        });
+        drafts[agent.id] = { version: data.version, edits, deleted, after, [agentPlan]: plan };
+        clearSelection();
+        const top = content.scrollTop;
+        loadRows(view); content.scrollTop = top;
+      } catch (error) {
+        if (dialog.open && request === agentRequest) $('agent-file').textContent = error.message;
+      }
+    }
+    function loadRows(json = false) {
+      rows = splitSource(data.source); matches = []; cursor = -1; view = undefined;
+      const edits = drafts[agent.id]?.edits || [];
+      const plan = drafts[agent.id]?.[agentPlan] || {};
+      for (const [line, patch] of Object.entries(plan)) {
+        if (!patch) continue;
+        const row = rows[line - 1], { skip, ...fields } = patch;
+        if (skip) {
+          row.value.message.content = row.value.message.content.filter((_, i) => !skip.includes(i));
+          delete row.value.toolUseResult;
+        }
+        Object.assign(row.value, fields);
+        row.raw = JSON.stringify(row.value);
+      }
+      for (const edit of edits) {
+        const row = rows[edit.line - 1], message = row.value.message;
+        if (typeof message.content === 'string') message.content = edit.value;
+        else message.content[edit.block].text = edit.value;
+        row.raw = JSON.stringify(row.value);
+      }
+      rows = rows.filter(r => plan[r.line] !== null);
+      const count = Object.values(plan).filter(p => p === null).length;
+      discard.hidden = !edits.length && !count;
+      $('agent-file').textContent = data.name + (discard.hidden ? '' :
+        ` · 暂存修改 ${edits.length} 处，删除 ${count} 行，请在主会话保存`);
+      renderStatus();
+      hits.replaceChildren(new Option('选择记录跳转', ''));
+      for (const row of rows) {
+        const match = safeguardMatch(row);
+        if (!match) continue;
+        const preview = match.input.slice(Math.max(0, match.index - 18), match.index + 42);
+        hits.add(new Option(`#${row.line} · ${preview}`, String(matches.length)));
+        matches.push(row);
+      }
+      next.hidden = hits.hidden = !matches.length;
+      next.textContent = `Safeguard · ${matches.length}`;
+      renderAgent(json);
+    }
+    function edit(line, block, original, entry) {
+      const editor = $('agent-edit'), input = $('agent-edit-text'), error = $('agent-edit-error');
+      const save = $('agent-edit-save'), cancel = $('agent-edit-cancel');
+      $('agent-edit-title').textContent = `编辑子代理消息 · #${line}`;
+      input.value = original; error.hidden = true;
+      input.oninput = () => { save.disabled = !input.value.trim() || input.value === original; };
+      input.oninput();
+      cancel.onclick = () => editor.close();
+      editor.oncancel = event => { if (input.readOnly) event.preventDefault(); };
+      editor.onclose = () => { input.value = ''; input.oninput = save.onclick = null; };
+      save.onclick = () => {
+        const edits = (drafts[agent.id]?.edits || []).filter(e => e.line !== line || e.block !== block);
+        edits.push({ line, block, value: input.value });
+        drafts[agent.id] = { ...drafts[agent.id], version: data.version, edits };
+        const position = entry.offsetTop - content.scrollTop;
+        const ordinal = Array.from(content.children).indexOf(entry);
+        editor.close(); loadRows();
+        content.scrollTop = (content.children[ordinal]?.offsetTop || 0) - position;
+      };
+      editor.showModal(); input.focus();
+    }
+    function renderAgent(json) {
+      if (view === json) return;
+      view = json;
+      chat.setAttribute('aria-pressed', String(!json));
+      raw.setAttribute('aria-pressed', String(json));
+      if (!json) { content.replaceChildren(agentConversation(rows, edit, agentControls)); icons(); }
+      else {
+        const fragment = document.createDocumentFragment();
+        for (const row of rows) {
+          const line = document.createElement('pre'), match = safeguardPattern.exec(row.raw);
+          line.dataset.line = row.line; line.dataset.agentRow = row.line;
+          if (match) {
+            const mark = document.createElement('mark'); mark.textContent = match[0];
+            line.append(row.raw.slice(0, match.index), mark, row.raw.slice(match.index + match[0].length));
+          } else line.textContent = row.raw;
+          if (hasSafeguard(row)) line.className = 'has-safeguard';
+          if (['user','assistant','system','progress'].includes(row.value?.type)) line.prepend(agentControls(row));
+          fragment.append(line);
+        }
+        content.replaceChildren(fragment);
+        icons();
+      }
+      content.scrollTop = 0;
+    }
+    function jump(index) {
+      renderAgent(true);
+      cursor = index;
+      hits.value = '';
+      next.textContent = `Safeguard · ${index + 1}/${matches.length}`;
+      const line = content.querySelector(`[data-line="${matches[index].line}"]`);
+      (line.querySelector('mark') || line).scrollIntoView({ block: 'center' });
+    }
+    chat.disabled = raw.disabled = false;
+    chat.onclick = () => renderAgent(false);
+    raw.onclick = () => renderAgent(true);
+    next.onclick = () => jump((cursor + 1) % matches.length);
+    hits.onchange = () => { if (hits.value) jump(Number(hits.value)); };
+    loadRows();
+  } catch (error) {
+    if (request === agentRequest) content.textContent = '无法读取子代理记录：' + error.message;
+  }
+}
+
 function renderChatTree() {
   endProjectDrag();
   closeProjectMenu();
@@ -1345,6 +1724,10 @@ function renderChatTree() {
       const button = document.createElement('button');
       button.className = 'chat-item' + (row.id === state.sync?.id ? ' selected' : '');
       button.dataset.threadId = row.id; button.textContent = row.title; button.title = row.title;
+      if (row.archivePending) {
+        button.textContent = '待同步 · ' + row.title;
+        button.title = '仅工作台已归档，关闭该会话后右键同步到 Antigravity。' + row.title;
+      }
       button.onclick = () => openChat(row.id);
       const entry = document.createElement('div'); entry.className = 'session-row';
       const menu = messageButton('ellipsis', `会话菜单：${row.title}`,
@@ -1355,6 +1738,7 @@ function renderChatTree() {
         if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openSessionMenu(event, row, group, button);
       };
       entry.append(button, menu); children.append(entry);
+      if (row.subagentCount) children.append(subagentList(row));
     }
     if (expanded && (group.total ?? group.threads.length) > shown) {
       const loading = local.loadingProjects.has(group.key);
@@ -1434,11 +1818,26 @@ $('session-context-menu').onclick = async event => {
     }
     result = await api('/api/session/' + action, body);
     if (current && deleting) clearCurrentSession();
-    if (action === 'archive') {
-      local.expanded.add('archived'); local.searchCollapsed.delete('archived');
-    }
     const refreshed = await refreshChats();
-    if (current && !deleting && local.provider === 'codex') {
+    if (refreshed && !deleting) {
+      // The destination may have been collapsed, or the moved row may be past page one.
+      let group = local.groups.find(item => item.threads.some(thread => thread.id === row.id));
+      if (!group && !local.searchScope && !$('chat-search').value.trim()) {
+        const found = await api('/api/sidebar?' + new URLSearchParams({ q: row.id }));
+        const destination = found.groups.find(item => item.threads.some(thread => thread.id === row.id));
+        group = local.groups.find(item => item.key === destination?.key);
+        if (group && !group.threads.some(thread => thread.id === row.id)) {
+          group.threads.unshift(destination.threads.find(thread => thread.id === row.id));
+        }
+      }
+      if (group) {
+        local.expanded.add(group.key); local.searchCollapsed.delete(group.key);
+        renderChatTree();
+        Array.from($('chat-list').querySelectorAll('.chat-item')).find(item =>
+          item.dataset.threadId === row.id)?.scrollIntoView({ block: 'nearest' });
+      }
+    }
+    if (current && !deleting) {
       const data = await api('/api/open?' + query);
       await readFile(new File([data.source], data.name), null,
         { ...state.sync, version: data.version, info: data.info, inherited: data.inherited || [] });
@@ -1447,6 +1846,7 @@ $('session-context-menu').onclick = async event => {
     if (result.journalPending) toast(`已删除会话，备份日志未完成，请检查 ${result.backupPath}`);
     else if (!refreshed) toast(`${label}成功，请刷新会话列表。`);
     else if (deleting) toast('会话已删除，删除前的快照已保留在备份管理中。');
+    else if (local.provider === 'claude') toast(result.archived ? '已在工作台归档，Claude Code 本地列表不变。' : '已在工作台取消归档。');
     else toast(result.archived ? '会话已移至“归档”。' : '会话已移回原项目。');
   } catch (error) {
     if (result && current) clearCurrentSession();
@@ -1467,18 +1867,66 @@ async function openChat(id) {
   } catch (error) { toast(`无法读取聊天：${error.message}`); }
   finally { state.busy = false; renderStatus(); }
 }
-async function createEditedCopy(attempt) {
+async function confirmCopy({ id, version }, title, message, action) {
+  const options = await api('/api/session/copy-options?' + new URLSearchParams({ id, version }));
+  const auto = $('copy-version'), archive = $('copy-archive'), input = $('copy-title');
+  auto.checked = true;
+  archive.disabled = options.archived;
+  archive.checked = !options.archived;
+  $('copy-archive-label').textContent = options.archived ? '上一版已归档' :
+    local.provider === 'claude' ? '打开新会话后仅在工作台归档上一版' : '打开新会话后归档上一版';
+  let custom = options.base;
+  input.oninput = () => { custom = input.value; $('dialog-confirm').disabled = !custom.trim(); };
+  auto.onchange = () => {
+    input.readOnly = auto.checked;
+    input.value = auto.checked ? options.title : custom;
+    $('dialog-confirm').disabled = !input.value.trim();
+    if (!auto.checked) { input.focus(); input.select(); }
+  };
+  auto.onchange();
+  $('copy-options').hidden = false;
+  try {
+    if (!await confirmAction(title, message, action)) return null;
+    return { autoVersion: auto.checked, copyTitle: input.value.trim(), archive: archive.checked };
+  } finally {
+    $('copy-options').hidden = true;
+    $('dialog-confirm').disabled = false;
+  }
+}
+async function createSessionCopy(route, attempt, title, message, action) {
   let created = null;
   try {
-    created = await api('/api/copy', attempt);
+    if (local.provider === 'claude' && route === '/api/copy') {
+      attempt.agentDrafts = state.sync.agentDrafts || {};
+      message += ` 一起复制全部 ${state.sync.info.metadata.subagentCount || 0} 个子代理，其中 ${agentDraftCount()} 个有暂存修改。`;
+    }
+    const choice = await confirmCopy(attempt, title, message, action);
+    if (!choice) return;
+    const { archive, ...naming } = choice;
+    created = await api(route, { ...attempt, ...naming });
     const data = await api('/api/open?' + new URLSearchParams({ id: created.threadId }));
+    if (created.threadId === attempt.id || data.info.metadata.id !== created.threadId) {
+      throw new Error('新会话 ID 不匹配');
+    }
+    if (created.agentCount && data.info.metadata.subagentCount !== created.agentCount) {
+      throw new Error('子代理数量不匹配，未归档原会话');
+    }
     await readFile(new File([data.source], data.name), null,
       { id: created.threadId, provider: local.provider, version: data.version, info: data.info,
         inherited: data.inherited || [], backup: created.backupPath });
     local.tableRequest++; local.tableOffset = 0; local.row = null;
     $('db-row-detail').textContent = '未选择数据行';
+    let status = '已创建新会话。';
+    if (archive) {
+      try {
+        await api('/api/session/archive', { id: attempt.id, version: attempt.version, afterCopy: true });
+        status += local.provider === 'claude' ? '上一版已在工作台归档。' : '上一版已归档。';
+      } catch (error) {
+        status += `上一版归档失败，${error.message}`;
+      }
+    }
     await refreshChats();
-    toast('已保存独立新会话，原会话保持不变。' + (created.resumeCommand ? `继续命令：${created.resumeCommand}` : ''));
+    toast(status + agentSaveSummary(created));
   } catch (copyError) {
     toast(created ? `副本已创建，但打开失败：${copyError.message}。副本 ID：${created.threadId}` :
       `保存独立副本失败：${copyError.message}。当前草稿仍保留。`);
@@ -1490,24 +1938,26 @@ async function saveAsNewSession() {
   try { source = validatedText(); } catch (error) { toast(error.message); return; }
   const label = local.provider === 'claude' ? 'Claude Code' :
     local.provider === 'antigravity' ? 'Antigravity (Gemini)' : 'Codex';
-  if (!await confirmAction(`基于当前会话创建新 ${label} 会话？`,
-    '将把当前内容（含未保存编辑）保存为一条独立的新会话，保留用户、助手和工具记录，不会修改原会话。原会话在读取后追加的内容不会包含在新会话中。创建完成后会自动打开新会话。',
-    '创建新会话')) return;
   state.busy = true; renderStatus();
   const attempt = { id: state.sync.id, version: state.sync.version, source, provider: local.provider,
     baselineSource: state.baseline, mirror: $('mirror-messages').checked };
   try {
-    await createEditedCopy(attempt);
+    await createSessionCopy('/api/copy', attempt, `基于当前会话创建新 ${label} 会话？`,
+      '新会话保留当前草稿、消息和工具记录，不包含读取后追加的内容。', '创建新会话');
   } finally {
     state.busy = false; render();
   }
+}
+function agentSaveSummary(result) {
+  return (result.agentCount ? ` 已包含 ${result.agentCount} 个子代理。` : '') +
+    (result.unmatched ? ` ${result.unmatched} 处未找到完全匹配的主会话记录，已保留原文。` : '');
 }
 async function saveSynced(source) {
   const claude = local.provider === 'claude';
   const antigravity = local.provider === 'antigravity';
   if (!await confirmAction(
     claude ? '保存 Claude Code 聊天？' : antigravity ? '保存 Antigravity (Gemini) 聊天？' : '同步保存 JSONL 和 SQLite？',
-    claude ? '将保存会话 JSONL、修复删除后的消息链及工具关联，并更新已有项目索引和匹配的输入历史。派生请求快照会清理，原数据自动备份。请先退出 Claude Code，正在运行或文件已变化时会拒绝写入。' :
+    claude ? `将一起保存主会话与 ${agentDraftCount()} 个暂存的子代理。清理派生请求缓存并更新相关索引，写入前统一备份。请先退出 Claude Code。` :
     antigravity ? '将写回 Antigravity (Gemini) 会话数据库（保留思考签名、附件与工具调用）、重排步骤索引并同步摘要与搜索索引，原数据库自动备份。请先关闭该对话或退出 Antigravity，正在使用或数据已变化时会拒绝写入。' :
     `将写入 ${state.name}，重新编号 ordinal，并重建这条聊天的 SQLite 索引。${$('mirror-messages').checked ? '同 ID 的单段文本消息副本和删除也会联动。' : ''}原文件和数据库将自动备份；Codex 正在使用该聊天或数据已发生变化时会拒绝写入。`, '同步保存')) return;
   state.busy = true; renderStatus();
@@ -1515,22 +1965,21 @@ async function saveSynced(source) {
     baselineSource: state.baseline, mirror: $('mirror-messages').checked };
   try {
     const data = await api('/api/save', { id: attempt.id, version: attempt.version,
-      source: attempt.source, mirror: attempt.mirror });
+      source: attempt.source, mirror: attempt.mirror, agentDrafts: state.sync.agentDrafts });
+    delete state.sync.agentDrafts;
     state.sync.version = data.version; state.sync.info = data.info;
     state.sync.inherited = data.inherited || [];
     state.sync.backup = data.backup;
     applySource(data.source, state.selected, false);
     state.baseline = data.source; state.draft = null;
     if (local.mode === 'sqlite') await loadTable();
-    toast(`同步完成${data.linkedChanges ? `，联动 ${data.linkedChanges} 条记录` : ''}，原数据已备份。`);
+    toast(`同步完成${data.linkedChanges ? `，联动 ${data.linkedChanges} 条记录` : ''}，原数据已备份。` + agentSaveSummary(data));
   } catch (error) {
     if (error.code !== 'writer_locked') {
       toast(`同步失败：${error.message}`);
-    } else if (await confirmAction('同步失败，保存副本？',
-      `${claude ? 'Claude Code 仍在运行' : antigravity ? 'Antigravity 正在使用这条对话' : 'Codex 正在使用这条聊天'}，原会话尚未写入。将把本次编辑的完整草稿保存为新会话，保留用户、助手和工具记录，不修改原会话。原会话在读取后追加的内容不会包含在副本中。取消后保留当前草稿。`, '保存独立副本')) {
-      await createEditedCopy(attempt);
     } else {
-      toast('已取消保存独立副本，当前草稿仍保留。');
+      await createSessionCopy('/api/copy', attempt, '同步失败，保存副本？',
+        '原会话正在使用，未写入修改。新会话将保留当前草稿，不包含读取后追加的内容。如果仍在使用，上一版不会归档。', '保存独立副本');
     }
   }
   finally { state.busy = false; render(); }

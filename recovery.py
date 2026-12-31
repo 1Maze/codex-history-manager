@@ -14,7 +14,7 @@ from store import (StoreError, HISTORY_TABLES, atomic_write, backup_database,
 from backup_management import backup_deletable, backup_title, delete_backup as delete_backup_directory
 
 
-SAFEGUARD = re.compile(r"saf[ae]guards?", re.I)
+SAFEGUARD = re.compile(r"saf[ae]guards?|safety\s+classifier", re.I)
 
 
 def file_hash(path):
@@ -338,7 +338,7 @@ class ExcerptMixin:
         plan, selected = recovery_plan(identifier, version, keep, snap["metadata"], turns, len(source.encode()), indices)
         return plan, selected, source
 
-    def create_copy(self, identifier, version, keep, handoff=None, mode="conversation", *, indices=None):
+    def create_copy(self, identifier, version, keep, handoff=None, mode="conversation", *, indices=None, copy_title=None):
         validate_copy(mode, handoff)
         with self.mutex:
             _, selected, source = self._excerpt(identifier, version, keep, indices)
@@ -352,7 +352,7 @@ class ExcerptMixin:
                 (m["text"] for turn in selected for m in turn["messages"] if m["role"] == "user"), "")
             label = " ".join(prompt.split())[:80] or "会话"
             title = label + (" · 对话截选" if mode == "conversation" else " · 恢复副本")
-            return self.create_edited_copy(identifier, version, draft, source, excerpt_mode=mode, excerpt_title=title)
+            return self.create_edited_copy(identifier, version, draft, source, excerpt_mode=mode, copy_title=copy_title or title)
 
 
 class RecoveryService:
@@ -526,7 +526,7 @@ class RecoveryService:
                 result["_sessionMeta"] = json.loads(jsonl_lines(path.read_text("utf-8"))[0])["payload"]
             return result
 
-    def create_copy(self, thread_id, version, keep, handoff=None, mode="conversation", *, indices=None):
+    def create_copy(self, thread_id, version, keep, handoff=None, mode="conversation", *, indices=None, copy_title=None):
         validate_copy(mode, handoff)
         store = self.store
         with store.mutex:
@@ -547,7 +547,7 @@ class RecoveryService:
                 backup = self.backup(thread_id, kind="recovery", _locked=True)
                 with tempfile.TemporaryDirectory(prefix="codex-recovery-copy-") as temporary:
                     home = Path(temporary).resolve()
-                    new_id = store.parser.create_text_session(home, handoff, plan["title"][:120] + suffix)
+                    new_id = store.parser.create_text_session(home, handoff, copy_title or plan["title"][:120] + suffix)
                     with connect(home / "state_5.sqlite", True) as db:
                         row = dict(db.execute("SELECT * FROM threads WHERE id=?", (new_id,)).fetchone())
                     source = Path(row["rollout_path"]).read_bytes()
@@ -595,7 +595,7 @@ class RecoveryService:
                             "toolCalls": plan["selectedToolCalls"] if mode == "conversation" else 0,
                             "textBytes": len(handoff.encode("utf-8"))}
 
-    def create_edited_copy(self, thread_id, version, source, baseline_source, mirror=True):
+    def create_edited_copy(self, thread_id, version, source, baseline_source, mirror=True, *, copy_title=None):
         store = self.store
         with store.mutex:
             baseline = store.snapshots.get(version)
@@ -633,7 +633,7 @@ class RecoveryService:
             prompt = next((text_content(r["payload"]["item"].get("content"))
                            for r in records if r["type"] == "event_msg" and
                            r["payload"].get("item", {}).get("type") == "UserMessage"), "编辑副本")
-            title = (metadata.get("name") or metadata["title"])[:120] + " · 编辑副本"
+            title = copy_title or (metadata.get("name") or metadata["title"])[:120] + " · 编辑副本"
             with tempfile.TemporaryDirectory(prefix="codex-edited-copy-") as temporary:
                 home = Path(temporary).resolve()
                 new_id = store.parser.create_text_session(home, "编辑副本", title)

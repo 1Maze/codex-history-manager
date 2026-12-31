@@ -3,6 +3,8 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+from session_actions import archive_marker, change_session, copy_options
 
 from antigravity_store import (
     AntigravityStore,
@@ -403,6 +405,61 @@ class AntigravityStoreTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "writer_locked")
             finally:
                 unlock_file(handle)
+
+    def test_native_archive_round_trip_and_copy(self):
+        ann = self.store.annotations_dir / (CONV_ID + ".pbtxt")
+        title = 'title:"Literal archived:false"  pinned:true'
+        ann.write_text(title + '  archived:false  archival_status_timestamp:{seconds:1}\n')
+        marker = archive_marker(self.store, CONV_ID)
+        marker.parent.mkdir()
+        marker.touch()
+        self.assertTrue(self.store.sidebar()["groups"][0]["threads"][0]["archivePending"])
+        with sqlite3.connect(self.store.summaries_db) as db:
+            db.executemany("INSERT INTO conversations_fts(conversation_id,archived) VALUES (?,0)",
+                           [(CONV_ID,), (CONV_ID,), (CHILD_ID,)])
+        original = self.store.open(CONV_ID)
+        for archived in (True, False):
+            version = self.store.open(CONV_ID)["version"]
+            change_session(self.store, self.store, "antigravity", "archive" if archived else "unarchive",
+                           CONV_ID, version)
+            self.assertFalse(marker.exists())
+            self.assertIn(title, ann.read_text())
+            self.assertEqual(ann.read_text().count("archival_status_timestamp"), 1)
+            self.assertIn("archived:" + str(archived).lower(), ann.read_text()[len(title):])
+            fresh = AntigravityStore(self.home)
+            opened = fresh.open(CONV_ID)
+            self.assertEqual(original["source"], opened["source"])
+            self.assertEqual(opened["info"]["metadata"]["archived"], archived)
+            self.assertEqual(copy_options(fresh, "antigravity", CONV_ID, opened["version"])["archived"], archived)
+            with sqlite3.connect(fresh.summaries_db) as db:
+                raw, = db.execute("SELECT raw_summary FROM conversation_summaries WHERE conversation_id=?", (CONV_ID,)).fetchone()
+                fields = pb_decode(pb_first(pb_decode(raw), 15, 2))
+                self.assertEqual(pb_first(fields, 4, 0), int(archived))
+                self.assertGreater(pb_first(pb_decode(pb_first(fields, 5, 2)), 1, 0), 1)
+                self.assertEqual({v for v, in db.execute("SELECT archived FROM conversations_fts WHERE conversation_id=?",
+                                                        (CONV_ID,))}, {int(archived)})
+                self.assertEqual(db.execute("SELECT archived FROM conversations_fts WHERE conversation_id=?",
+                                            (CHILD_ID,)).fetchone()[0], 0)
+            if archived:
+                new = fresh.create_edited_copy(CONV_ID, opened["version"], opened["source"], opened["source"])
+                self.assertFalse(fresh._read_summaries_index()[new["threadId"]]["archived"])
+                fresh._sync_summary_db(CONV_ID, fresh._read_db_state(self.db_path))
+                with sqlite3.connect(fresh.summaries_db) as db:
+                    self.assertEqual(db.execute("SELECT DISTINCT archived FROM conversations_fts WHERE conversation_id=?",
+                                                (CONV_ID,)).fetchall(), [(1,)])
+
+    def test_archive_locked_and_write_failure_preserve_state(self):
+        opened = self.store.open(CONV_ID)
+        ann = self.store.annotations_dir / (CONV_ID + ".pbtxt")
+        before = ann.read_bytes()
+        def archive():
+            change_session(self.store, self.store, "antigravity", "archive", CONV_ID, opened["version"])
+        with patch.object(self.store, "is_locked", return_value=True), self.assertRaises(StoreError):
+            archive()
+        with patch("antigravity_store.atomic_write", side_effect=OSError("fail")), self.assertRaises(OSError):
+            archive()
+        self.assertEqual(ann.read_bytes(), before)
+        self.assertFalse(self.store._read_summaries_index()[CONV_ID]["archived"])
 
     def test_backup_restore_and_delete(self):
         opened = self.store.open(CONV_ID)

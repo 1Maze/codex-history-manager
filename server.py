@@ -13,7 +13,7 @@ from store import ChatStore, StoreError, encode
 from recovery import RecoveryService
 from claude_store import ClaudeStore
 from antigravity_store import AntigravityStore
-from session_actions import change_session, mark_missing_sessions
+from session_actions import change_session, copy_options, mark_missing_sessions
 
 
 STATIC = Path(__file__).parent / "static"
@@ -136,6 +136,10 @@ class Handler(BaseHTTPRequestHandler):
                                                        offset, min(limit, 5))
                 elif parsed.path == "/api/open":
                     result = store.open(thread_id)
+                elif parsed.path == "/api/subagents" and provider == "claude":
+                    result = store.subagents(thread_id, args.get("agent"))
+                elif parsed.path == "/api/session/copy-options":
+                    result = copy_options(store, provider, thread_id, args.get("version"))
                 elif parsed.path == "/api/session/preview":
                     opened = store.open(thread_id)
                     result = {"version": opened["version"], "metadata": opened["info"]["metadata"]}
@@ -172,7 +176,8 @@ class Handler(BaseHTTPRequestHandler):
             route = urlparse(self.path).path
             if route not in ("/api/save", "/api/copy", "/api/backup", "/api/backups/delete", "/api/restore",
                              "/api/recovery/preview", "/api/recovery/create", "/api/session/archive",
-                             "/api/session/unarchive", "/api/session/delete"):
+                             "/api/session/unarchive", "/api/session/delete", "/api/subagents/save",
+                             "/api/subagents/preview-delete"):
                 raise StoreError("接口不存在。", 404)
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 raise StoreError("需要 application/json 请求。", 415)
@@ -184,15 +189,51 @@ class Handler(BaseHTTPRequestHandler):
                 raise StoreError("请求必须为 JSON 对象。")
             provider = body.get("provider", "codex")
             store, maintenance = self.server.provider(provider)
+            agent_options = {}
+            if "agentDrafts" in body:
+                if provider != "claude" or route not in ("/api/save", "/api/copy"):
+                    raise StoreError("子代理草稿只能随 Claude 主会话保存。")
+                agent_options["agent_drafts"] = body["agentDrafts"]
             if route.startswith("/api/session/"):
                 result = change_session(store, maintenance, provider, route.rsplit("/", 1)[1],
-                                        body.get("id"), body.get("version"), body.get("confirmation"))
+                                        body.get("id"), body.get("version"), body.get("confirmation"),
+                                        after_copy=body.get("afterCopy") is True)
+            elif route == "/api/subagents/preview-delete" and provider == "claude":
+                result = store.preview_agent_delete(body.get("id"), body.get("agent"), body.get("version"),
+                                                    body.get("deleted"), body.get("after"))
+            elif route == "/api/subagents/save":
+                if provider != "claude":
+                    raise StoreError("仅 Claude Code 支持子代理编辑。")
+                result = store.save_agent(body.get("id"), body.get("agent"), body.get("version"),
+                                          line=body.get("line"), block=body.get("block"),
+                                          value=body.get("value"), backup_id=body.get("backupId"))
             elif route == "/api/save":
                 result = store.save(body.get("id"), body.get("version"),
-                                               body.get("source"), body.get("mirror", True))
-            elif route == "/api/copy":
-                result = maintenance.create_edited_copy(body.get("id"), body.get("version"),
-                    body.get("source"), body.get("baselineSource"), body.get("mirror", True))
+                                    body.get("source"), body.get("mirror", True), **agent_options)
+            elif route in ("/api/copy", "/api/recovery/create"):
+                def create(**options):
+                    if route == "/api/copy":
+                        return maintenance.create_edited_copy(body.get("id"), body.get("version"),
+                            body.get("source"), body.get("baselineSource"), body.get("mirror", True), **options, **agent_options)
+                    return maintenance.create_copy(body.get("id"), body.get("version"), body.get("keep", 1),
+                        body.get("handoff"), mode=body.get("mode", "conversation"),
+                        indices=body.get("indices"), **options)
+
+                if "autoVersion" not in body:
+                    result = create()
+                elif body["autoVersion"] is True:
+                    # Recheck under the creation lock in case two tabs previewed the same number.
+                    with store.mutex:
+                        options = copy_options(store, provider, body.get("id"), body.get("version"))
+                        result = create(copy_title=options["title"])
+                elif body["autoVersion"] is False:
+                    title = body.get("copyTitle")
+                    if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 150
+                            or any(ord(c) < 32 for c in title)):
+                        raise StoreError("会话标题须为 1 到 150 个字符的单行文本。")
+                    result = create(copy_title=title.strip())
+                else:
+                    raise StoreError("自动编号选项无效。")
             elif route == "/api/backup":
                 result = maintenance.backup(body.get("id"))
             elif route == "/api/backups/delete":
@@ -202,10 +243,6 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/recovery/preview":
                 result = maintenance.preview(body.get("id"), body.get("version"), body.get("keep", 1),
                                              indices=body.get("indices"))
-            else:
-                result = maintenance.create_copy(body.get("id"), body.get("version"), body.get("keep", 1),
-                                                 body.get("handoff"), mode=body.get("mode", "conversation"),
-                                                 indices=body.get("indices"))
             self.respond(200, result)
         except (StoreError, ValueError, sqlite3.Error, OSError) as error:
             self.respond(error.status if isinstance(error, StoreError) else 400,

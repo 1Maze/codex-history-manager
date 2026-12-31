@@ -86,6 +86,19 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
     await page.selectOption('#type-filter', 'value:"visible"');
     await page.fill('#search', '"id":80');
     assert.equal(await page.locator('.record-item .safeguard-badge').textContent(), 'Safeguard');
+    assert.equal(await page.textContent('#safeguard-count'), '3');
+    await page.click('#safeguard-next');
+    assert.equal(await page.evaluate(() => state.selected), 1);
+    assert.equal(await page.inputValue('#search'), '');
+    await page.selectOption('#safeguard-list', '2');
+    assert.deepEqual(await page.evaluate(() => [state.page, state.selected]), [1, 82]);
+    assert.equal(await page.locator('#editor').evaluate(e => e.value.slice(e.selectionStart, e.selectionEnd)), 'safeguard');
+    await page.click('#safeguard-next');
+    assert.equal(await page.textContent('#safeguard-count'), '1/3');
+    await page.click('#safeguard-next');
+    assert.equal(await page.evaluate(() => state.selected), 80);
+    await page.selectOption('#type-filter', 'value:"visible"');
+    await page.fill('#search', '"id":80');
     const original = await page.evaluate(() => state.source);
     await page.click('#delete-keywords');
     assert.match(await page.textContent('#dialog-message'), /3 条/);
@@ -135,6 +148,14 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
     });
     assert.deepEqual(await page.evaluate(() => keywordDeletionTargets().map(target => target.index)), [1, 2]);
     assert.equal(await page.locator('.conversation-message').count(), 3);
+    assert.equal(await page.locator('.conversation-message .safeguard-badge').count(), 2);
+    assert.equal(await page.textContent('#safeguard-count'), '7');
+    await page.click('#safeguard-next');
+    assert.equal(await page.evaluate(() => state.selected), 1);
+    assert.equal(await page.locator('#editor').evaluate(e => e.value.slice(e.selectionStart, e.selectionEnd)), 'safety classifier');
+    await page.selectOption('#safeguard-list', '2');
+    assert.equal(await page.evaluate(() => state.selected), 4);
+    await page.click('#conversation-mode');
     await page.click('#delete-keywords');
     assert.match(await page.textContent('#dialog-message'), /隐藏提示 2 条/);
     await page.screenshot({ path: path.join(__dirname, 'qa', 'delete-hidden-notices-desktop.png') });
@@ -177,10 +198,13 @@ with tempfile.TemporaryDirectory(prefix="keyword-delete-browser-") as temporary:
       const records = [{ type: 'session_meta', payload: { id: 'fixture', note: 'safeguards' } },
         { type: 'event_msg', payload: { type: 'agent_message', message: 'CYBER remove' } },
         { type: 'event_msg', payload: { type: 'user_message', message: 'keep' } }];
-      const inherited = [{ source: '{"type":"event_msg","payload":{"type":"agent_message","message":"cyber inherited"}}\n' }];
+      const inherited = [{ source: '{"type":"event_msg","payload":{"type":"agent_message","message":"cyber inherited safeguard"}}\n' }];
       await readFile(new File([records.map(row => JSON.stringify(row) + '\n').join('')], 'linked.jsonl'),
         null, { id: 'fixture', inherited });
     });
+    await page.click('#safeguard-next');
+    assert.equal(await page.textContent('#history-source-data mark'), 'safeguard');
+    await page.keyboard.press('Escape');
     await page.click('#delete-keywords');
     assert.match(await page.textContent('#dialog-message'), /1 条/);
     assert.match(await page.textContent('#dialog-message'), /session_meta/);

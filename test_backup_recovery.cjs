@@ -90,9 +90,11 @@ with tempfile.TemporaryDirectory(prefix="backup-recovery-browser-") as temporary
     assert.equal(await page.evaluate(() => state.rows[0].value.payload.history_base), undefined);
     assert.equal(await page.evaluate(() => state.rows[0].value.payload.forked_from_id), undefined);
     assert.match(await page.evaluate(() => state.source), /目标：继续测试/);
+    assert.equal(await page.evaluate(() => state.sync.info.metadata.name), '同步测试聊天 · V2');
     assert.equal(await page.evaluate(() => transcript.prompts.length), 1);
     await page.evaluate(() => openChat('11111111-1111-4111-8111-111111111111'));
     assert.equal(await page.evaluate(() => state.source), original);
+    assert.ok(await page.evaluate(() => state.sync.info.metadata.archived));
     await page.click('#recovery-mode');
     await page.selectOption('#recovery-copy-mode', { value: 'conversation' });
     await page.click('#preview-recovery');
@@ -107,6 +109,16 @@ with tempfile.TemporaryDirectory(prefix="backup-recovery-browser-") as temporary
     assert.equal(await page.evaluate(() => state.rows.filter(r => r.value?.type === 'event_msg' &&
       r.value.payload?.item?.type === 'CommandExecution').length), 1);
     assert.match(await page.evaluate(() => state.source), /fixture output/);
+    assert.equal(await page.evaluate(() => state.sync.info.metadata.name), '同步测试聊天 · V3');
+    const v3 = await page.evaluate(() => state.sync.id);
+    await page.click('#save-copy');
+    await page.waitForSelector('#copy-options');
+    assert.equal(await page.inputValue('#copy-title'), '同步测试聊天 · V4');
+    await page.click('#dialog-confirm');
+    await page.waitForFunction(id => !state.busy && state.sync.id !== id, v3, { timeout: 90000 });
+    assert.equal(await page.evaluate(() => state.sync.info.metadata.name), '同步测试聊天 · V4');
+    assert.ok(await page.evaluate(old => local.groups.some(group => group.key === 'archived' &&
+      group.threads.some(row => row.id === old)), v3));
     assert.doesNotMatch(await page.evaluate(() => state.source), /所选完整轮次的文本摘录/);
     await page.evaluate(() => openChat('11111111-1111-4111-8111-111111111111'));
     assert.equal(await page.evaluate(() => state.source), original);

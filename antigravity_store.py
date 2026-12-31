@@ -10,6 +10,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 from urllib.parse import unquote, urlparse
 import uuid
 
@@ -234,6 +235,44 @@ def parse_pbtxt_title(text):
         return json.loads('"' + match.group(1) + '"')
     except ValueError:
         return match.group(1)
+
+
+# Match only top-level annotation fields. Titles and map entries may contain
+# literal strings such as "archived:true" and must survive a round trip.
+_ANNOTATION_TOKEN = re.compile(
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\n]*|[{}<>]|'''
+    r'\barchived\s*:\s*(?P<flag>true|false|1|0)\b[,;]?|'
+    r'\barchival_status_timestamp\s*:?\s*(?:\{[^{}]*\}|<[^<>]*>)[,;]?')
+
+
+def archive_fields(text):
+    depth = 0
+    for token in _ANNOTATION_TOKEN.finditer(text):
+        if token[0] in ("{", "<"):
+            depth += 1
+        elif token[0] in ("}", ">"):
+            depth -= 1
+        elif not depth and token[0].startswith("archiv"):
+            yield token
+
+
+def annotation_archive_state(text, fallback=False):
+    return next((t["flag"] in ("true", "1") for t in archive_fields(text) if t["flag"]), fallback)
+
+
+def set_annotation_archive(text, archived, seconds, nanos):
+    for token in reversed(list(archive_fields(text))):
+        text = text[:token.start()] + text[token.end():]
+    return (text.rstrip() + f"\narchived:{str(archived).lower()}  "
+            f"archival_status_timestamp:{{seconds:{seconds}  nanos:{nanos}}}\n")
+
+
+def summary_archived(raw):
+    try:
+        annotations = pb_first(pb_decode(raw or b""), 15, 2)
+        return bool(pb_first(pb_decode(annotations or b""), 4, 0))
+    except ValueError:
+        return False
 
 
 def format_pbtxt_title(title):
@@ -785,10 +824,15 @@ class AntigravityStore(ExcerptMixin):
             with connect(self.summaries_db, True) as db:
                 rows = db.execute(
                     "SELECT conversation_id, title, preview, step_count, last_modified_time, "
-                    "workspace_uris, status, agent_name, parent_conversation_id, last_user_input_step_index "
+                    "workspace_uris, status, agent_name, parent_conversation_id, last_user_input_step_index, raw_summary "
                     "FROM conversation_summaries"
                 ).fetchall()
-                return {row["conversation_id"]: dict(row) for row in rows}
+                index = {}
+                for row in rows:
+                    item = dict(row)
+                    item["archived"] = summary_archived(item.pop("raw_summary"))
+                    index[item["conversation_id"]] = item
+                return index
         except sqlite3.Error:
             return {}
 
@@ -870,10 +914,13 @@ class AntigravityStore(ExcerptMixin):
             cwd = _extract_workspace_from_blob(db_state.get("trajectory_blob"))
 
         title = ""
+        archived = (summary_row or {}).get("archived", False)
         ann_path = self.annotations_dir / (identifier + ".pbtxt")
         if ann_path.is_file():
             try:
-                title = parse_pbtxt_title(ann_path.read_text("utf-8", errors="replace"))
+                text = ann_path.read_text("utf-8", errors="replace")
+                title = parse_pbtxt_title(text)
+                archived = annotation_archive_state(text, archived)
             except OSError:
                 pass
         if not title and summary_row:
@@ -891,6 +938,7 @@ class AntigravityStore(ExcerptMixin):
             "id": identifier,
             "cwd": cwd,
             "name": display_title,
+            "archived": archived,
             "title": display_title,
             "stepCount": len(records),
             "messageCount": message_count,
@@ -923,6 +971,7 @@ class AntigravityStore(ExcerptMixin):
                 wal_stat.st_mtime_ns if wal_stat else 0,
                 wal_stat.st_size if wal_stat else 0,
                 ann_mtime,
+                (summary_row or {}).get("archived", False),
                 (summary_row or {}).get("title", ""),
                 (summary_row or {}).get("workspace_uris", ""),
                 (summary_row or {}).get("step_count", -1),
@@ -938,7 +987,9 @@ class AntigravityStore(ExcerptMixin):
                     meta = {"id": identifier, "cwd": "", "name": identifier, "title": identifier}
                 self.catalog_cache[identifier] = (stamp, meta)
 
-            archived = archive_marker(self, identifier).is_file()
+            native = meta.get("archived", (summary_row or {}).get("archived", False))
+            pending = not native and archive_marker(self, identifier).is_file()
+            archived = native or pending
             key = "archived" if archived else project_key_for(meta.get("cwd", ""))
             if project_key and key != project_key:
                 continue
@@ -948,7 +999,8 @@ class AntigravityStore(ExcerptMixin):
 
             mtime = max(stat.st_mtime_ns, wal_stat.st_mtime_ns if wal_stat else 0)
             group = groups.setdefault(key, {"key": key, "name": name, "threads": []})
-            group["threads"].append({"id": identifier, "title": meta["name"], "_mtime": mtime})
+            group["threads"].append({"id": identifier, "title": meta["name"], "_mtime": mtime,
+                                     "archivePending": pending})
 
         ordered = sorted(groups.values(), key=lambda g: g["name"].casefold())
         for group in ordered:
@@ -1019,6 +1071,55 @@ class AntigravityStore(ExcerptMixin):
 
     def inspect(self, identifier):
         return self.open(identifier)["info"]
+
+    def set_archived(self, identifier, snap, archived):
+        """Called under writer(). Keep the native annotation, summary and search rows together."""
+        self._check_recovery(identifier)
+        self.assert_unlocked(identifier)
+        path = self.conversation_path(identifier)
+        if path != snap["path"] or self._db_fingerprint(self._read_db_state(path)) != snap["dbHash"]:
+            raise StoreError("Antigravity 会话已变化，请重新读取。", 409)
+        ann = self.annotations_dir / (identifier + ".pbtxt")
+        if self.owned(ann) != ann or ann.is_symlink() or self.summaries_db.is_symlink():
+            raise StoreError("Antigravity 标注或索引路径异常。", 409)
+        self.annotations_dir.mkdir(parents=True, exist_ok=True)
+        before = ann.read_bytes() if ann.exists() else None
+        seconds, nanos = divmod(time.time_ns(), 1_000_000_000)
+        text = (before or b"").decode("utf-8")
+        updated = set_annotation_archive(text, archived, seconds, nanos).encode("utf-8")
+        try:
+            with connect(self.summaries_db) if self.summaries_db.exists() else contextlib.nullcontext() as db:
+                if db is not None:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT raw_summary FROM conversation_summaries WHERE conversation_id=?",
+                                     (identifier,)).fetchone()
+                    if row:
+                        # CascadeTrajectorySummary.annotations = 15, archived = 4, status timestamp = 5.
+                        fields = pb_decode(row[0] or b"")
+                        annotations = pb_decode(pb_first(fields, 15, 2) or b"")
+                        annotations = pb_set(annotations, 4, 0, int(archived))
+                        timestamp = pb_encode([(1, 0, seconds), (2, 0, nanos)])
+                        annotations = pb_set(annotations, 5, 2, timestamp)
+                        raw = pb_encode(pb_set(fields, 15, 2, pb_encode(annotations)))
+                        db.execute("UPDATE conversation_summaries SET raw_summary=? WHERE conversation_id=?",
+                                   (raw, identifier))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversations_fts'").fetchone():
+                        db.execute("UPDATE conversations_fts SET archived=? WHERE conversation_id=?",
+                                   (int(archived), identifier))
+                self.assert_unlocked(identifier)
+                if (ann.read_bytes() if ann.exists() else None) != before:
+                    raise StoreError("Antigravity 标注已变化，请刷新后重试。", 409)
+                atomic_write(ann, updated)
+                if db is not None:
+                    db.commit()
+        except Exception:
+            if ann.exists() and ann.read_bytes() == updated:
+                if before is None:
+                    ann.unlink()
+                else:
+                    atomic_write(ann, before)
+            raise
+        self.catalog_cache.pop(identifier, None)
 
     def is_locked(self, identifier):
         if not self.check_locks:
@@ -1390,6 +1491,7 @@ class AntigravityStore(ExcerptMixin):
                             except ValueError:
                                 ann_fields = []
                         ann_fields = pb_set(ann_fields, 1, 2, effective_title.encode("utf-8"))
+                        ann_fields = pb_set(pb_set(ann_fields, 4, 0, None), 5, 2, None)
                         raw_fields = pb_set(raw_fields, 15, 2, pb_encode(ann_fields))
                         raw_fields = pb_set(raw_fields, 16, 0, last_user_idx if last_user_idx >= 0 else None)
                         if db_state.get("trajectory_blob"):
@@ -1412,14 +1514,15 @@ class AntigravityStore(ExcerptMixin):
                         workspace_label = folder_name(cwd)
 
                 if "conversations_fts" in tables and (existing or create_if_missing):
+                    archived = int(bool(existing) and summary_archived(existing["raw_summary"]))
                     db.execute("DELETE FROM conversations_fts WHERE conversation_id=?", (identifier,))
                     db.execute(
                         "INSERT INTO conversations_fts ("
                         "conversation_id, chunk_index, chunk_first_step, chunk_last_step, "
                         "last_modified_time, step_count, last_step_created_at, archived, "
                         "user_step_byte_offsets, agent_step_byte_offsets, title, workspace, project, "
-                        "user_body, agent_body) VALUES (?, -1, 0, 0, ?, ?, ?, 0, '', '', ?, ?, ?, '', '')",
-                        (identifier, now_ns, step_count, last_step_ns, effective_title, workspace_label, workspace_label),
+                        "user_body, agent_body) VALUES (?, -1, 0, 0, ?, ?, ?, ?, '', '', ?, ?, ?, '', '')",
+                        (identifier, now_ns, step_count, last_step_ns, archived, effective_title, workspace_label, workspace_label),
                     )
                     if user_parts or agent_parts:
                         db.execute(
@@ -1427,10 +1530,11 @@ class AntigravityStore(ExcerptMixin):
                             "conversation_id, chunk_index, chunk_first_step, chunk_last_step, "
                             "last_modified_time, step_count, last_step_created_at, archived, "
                             "user_step_byte_offsets, agent_step_byte_offsets, title, workspace, project, "
-                            "user_body, agent_body) VALUES (?, 0, 0, ?, 0, 0, 0, 0, ?, ?, '', '', '', ?, ?)",
+                            "user_body, agent_body) VALUES (?, 0, 0, ?, 0, 0, 0, ?, ?, ?, '', '', '', ?, ?)",
                             (
                                 identifier,
                                 max(0, step_count - 1),
+                                archived,
                                 json.dumps(user_offsets, separators=(",", ":")).encode("utf-8"),
                                 json.dumps(agent_offsets, separators=(",", ":")).encode("utf-8"),
                                 "".join(user_parts),
@@ -1558,7 +1662,7 @@ class AntigravityStore(ExcerptMixin):
         return {**prompt, "text": handoff, "attachments": 0}
 
     def create_edited_copy(self, identifier, version, source, baseline_source, mirror=True, *,
-                           excerpt_mode=None, excerpt_title=None):
+                           excerpt_mode=None, copy_title=None):
         with self.mutex, self.writer():
             snap = self.snapshots.get(version)
             if not snap or snap["id"] != identifier:
@@ -1607,7 +1711,7 @@ class AntigravityStore(ExcerptMixin):
                     raise StoreError("Antigravity 会话已变化，请重新读取。", 409)
                 backup_database(staged, destination)
 
-            title = excerpt_title or snap["metadata"]["name"] + " · 编辑副本"
+            title = copy_title or snap["metadata"]["name"] + " · 编辑副本"
             annotation = self.annotations_dir / (new_cascade_id + ".pbtxt")
             try:
                 self.annotations_dir.mkdir(parents=True, exist_ok=True)
